@@ -46,10 +46,19 @@ backend/app/
 ├── core/              cross-cutting: config, logging, exceptions, middleware
 ├── api/v1/            HTTP routers (thin: validate input, call a service, return a schema)
 ├── schemas/           shared Pydantic response/request contracts
-├── db/                Base (naming conventions), Database (engine + sessions), model registry
+├── db/                Base + mixins, Database (engine + sessions), OrganizationRepository, model registry
 ├── cache/             RedisClient (async redis-py pool)
-└── modules/           business modules (Sprint 2+)
+└── modules/
+    ├── identity/      users, sessions, refresh/reset tokens, password hashing, JWT, /auth
+    ├── organizations/ organizations, memberships, RBAC permissions, tenant context, /organizations
+    ├── companies/     /companies
+    ├── contacts/      /contacts
+    ├── leads/         /leads (+ conversion)
+    ├── audit/         audit_events + record_event()
+    └── dashboard/     /dashboard/summary (real counts)
 ```
+
+Cross-cutting helpers added in Sprint 2: `core/rate_limit.py` (Redis or in-memory limiter), `core/email.py` (email delivery abstraction), `schemas/common.py` (pagination, input normalization).
 
 Every future business module follows the same internal shape:
 
@@ -63,12 +72,12 @@ Every future business module follows the same internal shape:
 
 **Rule:** modules call each other's *services*, never each other's tables. This keeps the walls between rooms intact.
 
-### Planned modules
+### Modules
 
 | Module | Purpose | Sprint |
 |---|---|---|
-| `tenants`, `auth` | Workspaces, users, roles, login, tenant isolation | 2 |
-| `companies`, `contacts` | Accounts, people, leads | 3 |
+| `identity`, `organizations`, `audit` | Users, login, sessions, organizations, memberships, roles, tenant isolation, audit trail | 2 ✅ |
+| `companies`, `contacts`, `leads`, `dashboard` | Accounts, people, leads and conversion; live dashboard counts | 2 ✅ |
 | `pipeline` | Opportunities, stages, activities | 4 |
 | `integrations`, `ingestion` | HubSpot, Salesforce, Gmail, billing, support connectors and data pipelines | 5 |
 | `customer360`, `intelligence` | Unified timeline, lead scoring | 6 |
@@ -87,8 +96,49 @@ Both clients are created once in `create_app()`, stored on `app.state`, and clos
 
 1. `CORSMiddleware` checks that the browser origin is allowed.
 2. `RequestContextMiddleware` assigns an `X-Request-ID`, times the request, logs it, and converts any crash into a safe 500 response.
-3. FastAPI validates input with Pydantic, runs the endpoint, and validates the output schema.
-4. Errors leave in one consistent JSON shape (see [api-documentation.md](api-documentation.md)).
+3. FastAPI validates input with Pydantic.
+4. **Dependencies** run before the endpoint: `CurrentAuthDep` (who are you?), then `require_permission(...)` (which organization, is your membership active, may you do this?).
+5. The endpoint calls a **service**; the service uses an organization-scoped **repository**, records an **audit event**, and commits once.
+6. Errors leave in one consistent JSON shape (see [api-documentation.md](api-documentation.md)).
+
+## 3a. Identity and access (Sprint 2)
+
+### Sign-in and tokens
+
+```
+ Browser                                   API                                  PostgreSQL
+   | POST /auth/login {email,password}      |                                       |
+   |--------------------------------------->| verify Argon2id hash                  |
+   |                                        | create auth_session + refresh token ->| (hash only)
+   |<---------------------------------------|                                       |
+   |  body: access JWT (15 min)             |                                       |
+   |  Set-Cookie: revnex_refresh (HttpOnly) |                                       |
+   |                                        |                                       |
+   | GET /companies  Authorization: Bearer  |                                       |
+   |   X-Organization-ID: <org>             | verify JWT -> load user + session --->|
+   |--------------------------------------->| load membership -> check permission ->|
+   |                                        | query WHERE organization_id = <org> ->|
+   | ... 15 minutes later: 401 token_expired|                                       |
+   | POST /auth/refresh (cookie + CSRF hdr) | old token -> used_at; new token ----->|
+   |<---------------------------------------| new JWT + rotated cookie              |
+```
+
+**Why two tokens?** A token that works for a long time is dangerous if stolen, and one that expires quickly would make you log in every 15 minutes. So the browser holds a short-lived **access token** in memory, plus a long-lived **refresh token** that JavaScript cannot read and that is sent only to `/api/v1/auth`. Every refresh *rotates* the refresh token; presenting an already-used one means it was copied, so the whole session is revoked (**reuse detection**).
+
+**Why the database check on every request?** A JWT alone cannot be "taken back". By loading the session row (`sid` claim) and the user on each request, logout, password changes, disabled accounts and reuse detection take effect **immediately**.
+
+**Frontend side:** `AuthProvider` restores the session on page load by calling `/auth/refresh`. The API client attaches the token and `X-Organization-ID`, and on `401 token_expired` refreshes **once** (concurrent requests share one refresh; browser tabs take turns via the Web Locks API) and retries.
+
+### Multi-tenancy and RBAC
+
+- **Tenant = organization.** Users and organizations are many-to-many through `organization_memberships` (role + status).
+- **Organization selection:** the user picks an organization in the switcher; the frontend sends its id in `X-Organization-ID` (or in the path for `/organizations/{id}`). The server re-verifies the membership on every request; the id is never trusted on its own.
+- **RBAC:** `modules/organizations/permissions.py` is the single table mapping roles (Owner ⊃ Admin ⊃ Manager ⊃ Member) to permissions. Endpoints declare the permission they need (`require_permission(Permission.COMPANIES_DELETE)`); no route compares role names. Resource-level rules ("Members edit only their own leads") live in `OrganizationContext.require_record_access`.
+- **Isolation in depth:** request checks, then organization-scoped repositories, then composite foreign keys in PostgreSQL. See [database-design.md](database-design.md#3-tenant-isolation-how-organization-a-never-sees-organization-bs-data).
+
+### Audit trail
+
+`record_event()` adds an `audit_events` row **in the same transaction** as the action (if the action rolls back, so does the event). Events cover registration, logins (success and failure), logout, refresh-token reuse, password reset/change, organization and membership changes, and create/update/delete/convert of companies, contacts and leads. Metadata holds only non-sensitive facts such as changed field *names*; keys like `password`, `token` or `secret` are refused.
 
 ### Configuration
 
@@ -111,14 +161,19 @@ They are kept separate on purpose. If the database blips, we want traffic paused
 
 ```
 frontend/src/
-├── app/         config.ts (env), navigation.ts (sidebar + routes), routes.tsx, health provider
-├── layouts/     AppLayout: sidebar + top bar + page outlet
-├── components/  reusable UI (Panel, StatCard, Badge, EmptyState, SystemStatusPanel…)
-├── pages/       OverviewPage, ComingSoonPage, NotFoundPage
-├── services/    apiClient (Axios) + healthService: the only code that calls the API
-├── hooks/       useSystemStatusPolling, useBackendHealth
+├── app/         config, navigation (sidebar + routes), routes, AuthProvider, ToastProvider, health provider
+├── layouts/     AppLayout (sidebar + top bar), AuthLayout (sign-in pages)
+├── components/  ui/ (Button, fields, dialogs, pagination…), auth/ (route guards), crm/, layout/
+├── pages/       auth/, companies/, contacts/, leads/, settings/, Overview, Onboarding, ComingSoon
+├── services/    apiClient (token + org headers, refresh), session, auth/organization/crm services
+├── hooks/       useAuth, useApiQuery, useListParams, useMembers, …
+├── lib/         form validation, labels/formatting
 └── types/       TypeScript types mirroring backend schemas
 ```
+
+- **Route guards** (`RequireAuth`, `RequireOrganization`) are for user experience only; the API enforces access on every request.
+- **List state in the URL**: page, search and filters live in the query string (`/companies?q=acme&page=2`).
+- **Switching organizations** remounts the page, so no data from the previous organization stays on screen.
 
 - **One source of truth for navigation**: `navigation.ts` drives both the sidebar and the routes, so they can never drift apart.
 - **One health poller**: `BackendHealthProvider` polls every 30s and shares the result with the top bar and the dashboard.
@@ -130,7 +185,7 @@ frontend/src/
 
 | From | To PostgreSQL | To Redis |
 |---|---|---|
-| Windows (backend/.env) | `localhost:5433` | `localhost:6379` |
+| Windows (backend/.env) | `127.0.0.1:5433` | `127.0.0.1:6379` |
 | Inside Docker network | `postgres:5432` | `redis:6379` |
 
 *Why different?* Inside Docker, containers find each other by **service name** on a private network. Windows reaches them through **published ports**. We publish PostgreSQL on 5433 because this machine already runs a native PostgreSQL on 5432.
@@ -142,7 +197,7 @@ frontend/src/
 | Principle | How REVNEX does it |
 |---|---|
 | Config from environment | pydantic-settings; no hard-coded hosts or secrets |
-| Stateless processes | No local files or in-memory sessions; state lives in PostgreSQL/Redis |
+| Stateless processes | No local files or in-memory sessions; sessions and tokens live in PostgreSQL, rate-limit counters in Redis |
 | Containers | Slim, non-root images for backend and frontend |
 | External backing services | Database and Redis are reached by URL only, so they can be swapped for managed services |
 | Health/readiness probes | `/api/v1/health`, `/api/v1/health/ready` |

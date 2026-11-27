@@ -1,0 +1,91 @@
+"""Role-based access control (RBAC): the single place that maps roles to permissions.
+
+Endpoints never compare role names. They ask for a *permission* (e.g.
+``Permission.COMPANIES_DELETE``) and this table decides which roles have it.
+Adding a role or permission later means editing this file only.
+
+"own" vs "any": a Member may update the leads/contacts they own or created;
+Managers and above may update any record in the organization.
+"""
+
+from enum import StrEnum
+
+from app.modules.organizations.models import OrganizationRole
+
+
+class Permission(StrEnum):
+    ORGANIZATION_READ = "organization:read"
+    ORGANIZATION_UPDATE = "organization:update"
+    MEMBERS_READ = "members:read"
+    MEMBERS_MANAGE = "members:manage"
+    # Granting/removing the Owner role (ownership transfer) is owner-only.
+    MEMBERS_MANAGE_OWNERS = "members:manage_owners"
+    AUDIT_READ = "audit:read"
+
+    COMPANIES_READ = "companies:read"
+    COMPANIES_CREATE = "companies:create"
+    COMPANIES_UPDATE = "companies:update"
+    COMPANIES_DELETE = "companies:delete"
+
+    CONTACTS_READ = "contacts:read"
+    CONTACTS_CREATE = "contacts:create"
+    CONTACTS_UPDATE_OWN = "contacts:update_own"
+    CONTACTS_UPDATE_ANY = "contacts:update_any"
+    CONTACTS_DELETE = "contacts:delete"
+
+    LEADS_READ = "leads:read"
+    LEADS_CREATE = "leads:create"
+    LEADS_UPDATE_OWN = "leads:update_own"
+    LEADS_UPDATE_ANY = "leads:update_any"
+    LEADS_DELETE = "leads:delete"
+    LEADS_CONVERT = "leads:convert"
+
+    # Set a record's owner to someone other than yourself.
+    RECORDS_ASSIGN = "records:assign"
+
+
+_MEMBER = frozenset(
+    {
+        Permission.ORGANIZATION_READ,
+        Permission.MEMBERS_READ,
+        Permission.COMPANIES_READ,
+        Permission.CONTACTS_READ,
+        Permission.CONTACTS_CREATE,
+        Permission.CONTACTS_UPDATE_OWN,
+        Permission.LEADS_READ,
+        Permission.LEADS_CREATE,
+        Permission.LEADS_UPDATE_OWN,
+        Permission.LEADS_CONVERT,
+    }
+)
+_MANAGER = _MEMBER | {
+    Permission.COMPANIES_CREATE,
+    Permission.COMPANIES_UPDATE,
+    Permission.CONTACTS_UPDATE_ANY,
+    Permission.CONTACTS_DELETE,
+    Permission.LEADS_UPDATE_ANY,
+    Permission.LEADS_DELETE,
+    Permission.RECORDS_ASSIGN,
+}
+_ADMIN = _MANAGER | {
+    Permission.ORGANIZATION_UPDATE,
+    Permission.MEMBERS_MANAGE,
+    Permission.AUDIT_READ,
+    Permission.COMPANIES_DELETE,
+}
+_OWNER = _ADMIN | {Permission.MEMBERS_MANAGE_OWNERS}
+
+ROLE_PERMISSIONS: dict[OrganizationRole, frozenset[Permission]] = {
+    OrganizationRole.OWNER: frozenset(_OWNER),
+    OrganizationRole.ADMIN: frozenset(_ADMIN),
+    OrganizationRole.MANAGER: frozenset(_MANAGER),
+    OrganizationRole.MEMBER: _MEMBER,
+}
+
+
+def permissions_for(role: OrganizationRole | str) -> frozenset[Permission]:
+    return ROLE_PERMISSIONS[OrganizationRole(role)]
+
+
+def has_permission(role: OrganizationRole | str, permission: Permission) -> bool:
+    return permission in permissions_for(role)

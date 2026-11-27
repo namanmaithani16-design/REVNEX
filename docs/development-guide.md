@@ -44,6 +44,14 @@ These copies are **git-ignored**. Never commit them.
 
 > ⚠️ PostgreSQL saves the password **the first time its data volume is created**. Changing `.env` later does **not** change it. See "password authentication failed" in Troubleshooting.
 
+### Set the JWT signing secret (Sprint 2)
+
+The backend refuses to start without `JWT_SECRET_KEY` (at least 32 characters). Generate one and put it in **`backend\.env`**, and a *different* one in the root **`.env`** (used by the Docker backend container):
+```powershell
+py -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+Never reuse these values anywhere else, and never commit them.
+
 > ℹ️ Use **`127.0.0.1`**, not `localhost`, in `backend\.env`. On Windows, `localhost` is tried as IPv6 (`::1`) first. Docker only listens on IPv4, so each connection wastes about 2 seconds and the readiness check times out.
 
 ### Environment variables
@@ -57,6 +65,7 @@ These copies are **git-ignored**. Never commit them.
 | `REDIS_HOST_PORT` | `6379` | Port Windows uses to reach Docker Redis |
 | `BACKEND_HOST_PORT` / `FRONTEND_HOST_PORT` | `8000` / `3000` | Ports for the containerized app (Mode 2) |
 | `ENVIRONMENT`, `LOG_LEVEL`, `CORS_ORIGINS` | | Passed to the backend container |
+| `JWT_SECRET_KEY` | *(required)* | Signing secret for the backend **container** |
 
 Containers do **not** read `DATABASE_URL`/`REDIS_URL` from `.env`. `infrastructure/docker-compose.yml` builds them from the values above, using the Docker hostnames `postgres:5432` and `redis:6379`.
 
@@ -77,6 +86,17 @@ Containers do **not** read `DATABASE_URL`/`REDIS_URL` from `.env`. `infrastructu
 | `REDIS_URL` | *(empty)* | `redis://127.0.0.1:6379/0`. When set, the API connects and readiness requires Redis |
 | `REDIS_CONNECT_TIMEOUT_SECONDS` | `2` | Give up connecting to Redis after this long |
 | `READINESS_TIMEOUT_SECONDS` | `3` | Max wait for each readiness check |
+| `JWT_SECRET_KEY` | *(required)* | ≥32 random characters; signs access tokens. The `.env.example` placeholder is refused outside development |
+| `JWT_ALGORITHM` | `HS256` | `HS256`, `HS384` or `HS512` |
+| `ACCESS_TOKEN_TTL_MINUTES` | `15` | Access-token lifetime (1–60) |
+| `REFRESH_TOKEN_TTL_DAYS` / `SESSION_MAX_AGE_DAYS` | `14` / `30` | Refresh-token lifetime / absolute session limit |
+| `AUTH_COOKIE_SECURE` | `true` | `false` only for local `http://`; enforced `true` outside development/test |
+| `AUTH_COOKIE_SAMESITE` | `strict` | `strict` or `lax` |
+| `PASSWORD_HASH_TIME_COST` / `_MEMORY_KIB` / `_PARALLELISM` | `3` / `65536` / `4` | Argon2id cost; values below the OWASP minimum only allowed when `ENVIRONMENT=test` |
+| `PASSWORD_RESET_TTL_MINUTES` | `30` | Reset-link lifetime |
+| `EMAIL_BACKEND` | `disabled` | `disabled` (nothing is sent; the API says so) or `dev_outbox` (development/test only) |
+| `FRONTEND_BASE_URL` | `http://localhost:5173` | Where links in emails point |
+| `AUTH_RATE_LIMIT_ATTEMPTS` / `_WINDOW_SECONDS` | `10` / `300` | Attempts per window for login, register and password reset |
 
 **`frontend/.env.local`**
 
@@ -99,7 +119,7 @@ py -3.13 -m venv .venv                   # first time only
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements-dev.txt      # first time / after dependency changes
 alembic upgrade head                     # apply database migrations (safe to repeat)
-alembic current                          # should print: 0001 (head)
+alembic current                          # should print: 0002 (head)
 uvicorn app.main:create_app --factory --reload
 ```
 Open http://localhost:8000/docs. `GET /api/v1/health/ready` should return `200` with `"database":"ok","redis":"ok"`.
@@ -112,7 +132,11 @@ cd frontend
 npm ci                                   # first time / after dependency changes
 npm run dev
 ```
-Open http://localhost:5173. The top-right badge should say **API online**.
+Open **http://localhost:5173** (use `localhost`, not `127.0.0.1`, so the page and the API at `localhost:8000` are the same *site* and the `SameSite=Strict` refresh cookie is sent). Click **Create an account**: you become the Owner of a new organization and land on the dashboard.
+
+**Trying the password reset locally:** with `EMAIL_BACKEND=dev_outbox`, request a reset on the "Forgot password" page, then open **http://localhost:5173/dev/outbox** and click the link. No real email is sent.
+
+**Trying multiple organizations / roles:** register a second account in a private window, then in the first account go to *Settings → Members & roles* and invite the second email. The second user accepts under *Settings → Organizations* and can then switch organizations in the top bar.
 
 ## 4. Mode 2: everything in Docker
 
@@ -147,18 +171,27 @@ docker compose --profile app down                     # remove containers + netw
 **Backend** (`backend/`, venv active):
 ```powershell
 ruff check .            # lint
-ruff format .           # auto-format
+ruff format --check .   # formatting (use `ruff format .` to fix)
 mypy                    # strict type checking
-pytest                  # unit tests (no database or Redis needed)
-pytest -m integration   # real PostgreSQL + Redis tests (skipped unless the URLs below are set)
+pytest                  # everything; integration tests skip unless the URLs below are set
+pytest -m integration   # only the real-PostgreSQL/Redis tests
 ```
 
-Integration example (with Docker PostgreSQL and Redis running):
+Most Sprint 2 tests (auth, organizations, RBAC, **tenant isolation**, CRM) are integration tests: they run the real API against a real PostgreSQL. They use a **separate test database** so your development data is never touched.
+
+**One-time setup** (Docker PostgreSQL running; this only *creates* a new database):
 ```powershell
-$env:REVNEX_TEST_DATABASE_URL = "postgresql+asyncpg://revnex:<password>@127.0.0.1:5433/revnex"
-$env:REVNEX_TEST_REDIS_URL = "redis://127.0.0.1:6379/15"    # DB 15 keeps test keys apart
-pytest -m integration -rs                                  # -rs prints any skipped test and why
+"CREATE DATABASE revnex_test OWNER revnex;" | docker compose exec -T postgres psql -U revnex -d revnex
 ```
+
+**Run them:**
+```powershell
+$env:REVNEX_TEST_DATABASE_URL = "postgresql+asyncpg://revnex:<password>@127.0.0.1:5433/revnex_test"
+$env:REVNEX_TEST_REDIS_URL = "redis://127.0.0.1:6379/15"    # Redis DB 15 keeps test keys apart
+pytest -rs                                                # -rs lists any skipped test and why
+```
+
+> 🛡️ The fixtures **refuse to run** unless the database name ends in `_test`, because they delete all rows between tests. They migrate it with Alembic automatically.
 
 **Frontend** (`frontend/`):
 ```powershell
@@ -182,6 +215,14 @@ alembic upgrade head
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
+| Backend exits: `jwt_secret_key Field required` / `at least 32 characters` | `JWT_SECRET_KEY` missing or short in `backend\.env` | Generate one (section 2) and restart the backend |
+| `docker compose up`: `JWT_SECRET_KEY … not set` | Root `.env` lacks `JWT_SECRET_KEY` | Add it to the root `.env` (see `.env.example`) |
+| After sign-in, a page reload signs you out | Browser opened `127.0.0.1:5173` while the API is `localhost:8000` (different sites, so the `SameSite=Strict` cookie is not sent), or `AUTH_COOKIE_SECURE=true` on plain http | Open `http://localhost:5173`; keep `AUTH_COOKIE_SECURE=false` locally |
+| `429 Too many attempts` while testing login | Rate limit (10 attempts / 5 min per IP and email) | Wait for `Retry-After` seconds, or raise `AUTH_RATE_LIMIT_ATTEMPTS` locally |
+| "Email delivery is not configured" on Forgot password | `EMAIL_BACKEND=disabled` | Expected without an email provider. Locally use `EMAIL_BACKEND=dev_outbox` and open `/dev/outbox` |
+| `403 membership_inactive` | Your membership is suspended or the invitation is not accepted | Accept the invitation (Settings → Organizations) or ask an admin to reactivate you |
+| Integration tests abort: "test database name … must end with '_test'" | `REVNEX_TEST_DATABASE_URL` points at a real database | Point it at `…/revnex_test` |
+| `alembic check` reports new operations | A model changed without a migration | `alembic revision --autogenerate -m "…"`, review, commit |
 | `docker` is not recognized | Docker Desktop not installed, or terminal opened before install | Install it (section 1), start it, open a **new** terminal |
 | `docker version` shows no *Server* / "cannot connect to the Docker daemon" | Docker Desktop is not running | Start Docker Desktop, wait for "Engine running" |
 | `required variable POSTGRES_PASSWORD is missing a value` | Root `.env` missing, or you used `-f infrastructure/docker-compose.yml` (which ignores the root `.env`) | Create `.env` (section 2) and run plain `docker compose …` from the repository root |

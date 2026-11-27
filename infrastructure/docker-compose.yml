@@ -26,6 +26,12 @@ x-backend-environment: &backend-environment
   DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-revnex}:${POSTGRES_PASSWORD:?not set. Create the root .env (Copy-Item .env.example .env) and run 'docker compose' from the repository root}@postgres:5432/${POSTGRES_DB:-revnex}
   REDIS_URL: redis://redis:6379/0
   CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?not set. Add JWT_SECRET_KEY to the root .env (see .env.example)}
+  # Local stack only: served over plain http://localhost, so the refresh
+  # cookie cannot be Secure. Anything reachable over HTTPS must use true.
+  AUTH_COOKIE_SECURE: "false"
+  EMAIL_BACKEND: ${EMAIL_BACKEND:-dev_outbox}
+  FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-http://localhost:3000}
 
 services:
   postgres:

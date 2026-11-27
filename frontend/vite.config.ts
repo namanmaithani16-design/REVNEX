@@ -17,5 +17,8 @@ export default defineConfig({
     globals: true,
     setupFiles: ['./src/test/setup.ts'],
     css: false,
+    // The first render in a fresh jsdom worker can take >5 s on a slow disk
+    // (e.g. a OneDrive-synced folder). More time, same assertions.
+    testTimeout: 15_000,
   },
 })

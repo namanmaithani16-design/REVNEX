@@ -27,15 +27,72 @@ class AppError(Exception):
     status_code: int = status.HTTP_400_BAD_REQUEST
     code: str = "bad_request"
 
-    def __init__(self, message: str, *, details: Any = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        details: Any = None,
+        code: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.details = details
+        if code is not None:
+            self.code = code
+        self.headers = headers or {}
 
 
 class NotFoundError(AppError):
     status_code = status.HTTP_404_NOT_FOUND
     code = "not_found"
+
+
+class AuthenticationError(AppError):
+    """401: the caller is not (or no longer) signed in."""
+
+    status_code = status.HTTP_401_UNAUTHORIZED
+    code = "not_authenticated"
+
+    def __init__(self, message: str = "Authentication required.", **kwargs: Any) -> None:
+        kwargs.setdefault("headers", {"WWW-Authenticate": "Bearer"})
+        super().__init__(message, **kwargs)
+
+
+class PermissionDeniedError(AppError):
+    """403: signed in, but not allowed to do this."""
+
+    status_code = status.HTTP_403_FORBIDDEN
+    code = "permission_denied"
+
+
+class ConflictError(AppError):
+    """409: the request clashes with existing data (duplicate, wrong state)."""
+
+    status_code = status.HTTP_409_CONFLICT
+    code = "conflict"
+
+
+class InvalidReferenceError(AppError):
+    """422: the body points at a record that does not exist in this organization.
+
+    Deliberately identical for "does not exist" and "belongs to another
+    organization", so callers cannot probe other tenants' ids.
+    """
+
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    code = "invalid_reference"
+
+
+class RateLimitedError(AppError):
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    code = "rate_limited"
+
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__(
+            "Too many attempts. Please wait and try again.",
+            headers={"Retry-After": str(max(1, retry_after_seconds))},
+        )
 
 
 class ServiceUnavailableError(AppError):
@@ -55,7 +112,9 @@ def error_response(status_code: int, code: str, message: str, details: Any = Non
 
 async def _app_error_handler(_: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, AppError)  # noqa: S101 - narrowed by registration below
-    return error_response(exc.status_code, exc.code, exc.message, exc.details)
+    response = error_response(exc.status_code, exc.code, exc.message, exc.details)
+    response.headers.update(exc.headers)
+    return response
 
 
 async def _http_exception_handler(_: Request, exc: Exception) -> JSONResponse:

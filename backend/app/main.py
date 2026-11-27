@@ -16,13 +16,18 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1.router import api_router
+from app.api.v1.router import build_api_router
 from app.cache.redis import RedisClient
 from app.core.config import Settings, get_settings
+from app.core.email import EmailSender, build_email_sender
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import REQUEST_ID_HEADER, RequestContextMiddleware
+from app.core.rate_limit import InMemoryRateLimiter, RateLimiter, RedisRateLimiter
 from app.db.session import Database
+from app.modules.identity.router import CSRF_HEADER
+from app.modules.identity.security import PasswordService, TokenService
+from app.modules.organizations.dependencies import ORGANIZATION_HEADER
 from app.schemas.system import RootResponse
 
 logger = logging.getLogger(__name__)
@@ -32,11 +37,14 @@ def create_app(
     settings: Settings | None = None,
     database: Database | None = None,
     redis: RedisClient | None = None,
+    rate_limiter: RateLimiter | None = None,
+    email_sender: EmailSender | None = None,
 ) -> FastAPI:
-    """Build the application. Tests pass their own ``settings`` / ``database`` / ``redis``.
+    """Build the application. Tests pass their own dependencies.
 
     When ``redis`` is not given, it is built from ``REDIS_URL`` (or is ``None``
-    if that setting is empty).
+    if that setting is empty). The rate limiter uses Redis when available and
+    an in-process limiter otherwise.
     """
     settings = settings or get_settings()
     configure_logging(settings)
@@ -70,6 +78,12 @@ def create_app(
     app.state.settings = settings
     app.state.database = database or Database.from_settings(settings)
     app.state.redis = redis or RedisClient.from_settings(settings)
+    app.state.rate_limiter = rate_limiter or (
+        RedisRateLimiter(app.state.redis) if app.state.redis is not None else InMemoryRateLimiter()
+    )
+    app.state.email_sender = email_sender or build_email_sender(settings)
+    app.state.password_service = PasswordService(settings)
+    app.state.token_service = TokenService(settings)
     app.dependency_overrides[get_settings] = lambda: settings
 
     # Middleware added last runs first (outermost). CORS wraps RequestContext,
@@ -80,7 +94,13 @@ def create_app(
         allow_origins=settings.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", REQUEST_ID_HEADER],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            REQUEST_ID_HEADER,
+            ORGANIZATION_HEADER,
+            CSRF_HEADER,
+        ],
         expose_headers=[REQUEST_ID_HEADER],
     )
     register_exception_handlers(app)
@@ -96,5 +116,5 @@ def create_app(
             health_url=f"{settings.api_v1_prefix}/health",
         )
 
-    app.include_router(api_router, prefix=settings.api_v1_prefix)
+    app.include_router(build_api_router(settings), prefix=settings.api_v1_prefix)
     return app

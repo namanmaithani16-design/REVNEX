@@ -1,90 +1,140 @@
 # REVNEX Database Design
 
-## 1. What exists in Sprint 1
+## 1. What exists (after Sprint 2)
 
-Sprint 1 sets up the **plumbing**, not the business tables:
+| Migration | Creates |
+|---|---|
+| `0001` initial baseline (Sprint 1) | Nothing but Alembic's `alembic_version` bookmark |
+| `0002` identity, organizations, CRM, audit (Sprint 2) | The 10 tables below |
 
-| Piece | File | What it does |
+```
+                       ┌──────────────┐
+                       │    users     │  (global: one row per person)
+                       └──────┬───────┘
+          ┌──────────────────┼────────────────────────┐
+          │                  │                        │
+┌─────────▼────────┐ ┌───────▼────────────────┐ ┌─────▼──────────────────┐
+│  auth_sessions   │ │organization_memberships│ │ password_reset_tokens  │
+│ (one per device) │ │ user ⇄ organization,   │ │ (hash, expiry, used_at)│
+└─────────┬────────┘ │ role, status           │ └────────────────────────┘
+┌─────────▼────────┐ └───────▲────────────────┘
+│  refresh_tokens  │         │
+│ (hash, used_at)  │ ┌───────┴───────┐
+└──────────────────┘ │ organizations │  (the tenant)
+                     └───────┬───────┘
+     organization_id on every row below (NOT NULL, indexed, part of unique keys)
+          ┌──────────────────┼──────────────────┬───────────────┐
+   ┌──────▼─────┐     ┌──────▼─────┐     ┌──────▼─────┐   ┌─────▼────────┐
+   │ companies  │◄────┤  contacts  │◄────┤   leads    │   │ audit_events │
+   └────────────┘     └────────────┘     └────────────┘   └──────────────┘
+          ▲                                     │
+          └─────────────────────────────────────┘   (leads → companies, contacts)
+```
+
+| Table | Purpose | Key constraints |
 |---|---|---|
-| Declarative base | `backend/app/db/base.py` | Parent class for every future table, with a naming convention for constraints |
-| Engine + sessions | `backend/app/db/session.py` | One async connection pool per process; one session per request |
-| Model registry | `backend/app/db/models.py` | Where new models are imported so Alembic can "see" them |
-| Migrations | `backend/alembic/` | Async Alembic environment + baseline revision `0001` |
+| `users` | People who can sign in | `UNIQUE(email)` (stored lower-case); Argon2id `password_hash` only |
+| `auth_sessions` | One signed-in device; groups a family of refresh tokens | FK `user_id` CASCADE; `expires_at`, `revoked_at`, `revoked_reason` |
+| `refresh_tokens` | Single-use refresh tokens (rotation) | `UNIQUE(token_hash)` (SHA-256); `used_at` marks rotation |
+| `password_reset_tokens` | One-time password-reset tokens | `UNIQUE(token_hash)`; `expires_at`, `used_at` |
+| `organizations` | Tenants | `UNIQUE(slug)` |
+| `organization_memberships` | Which user belongs to which organization, with what role | `UNIQUE(organization_id, user_id)`; CHECK role ∈ owner/admin/manager/member; CHECK status ∈ active/invited/suspended |
+| `companies` | Accounts an organization sells to | `UNIQUE(organization_id, domain)`; `UNIQUE(organization_id, id)`; CHECK stage, non-negative numbers; money `NUMERIC(18,2)` + currency |
+| `contacts` | People | `UNIQUE(organization_id, email)`; composite FKs to company and owner (below) |
+| `leads` | Potential buyers | composite FKs to company, contact, owner; CHECK status/source/rating; CHECK converted ⇒ `converted_at` set |
+| `audit_events` | Who did what, when | indexes `(organization_id, created_at)`, `(actor_user_id, created_at)`; JSONB `metadata` |
 
-After `alembic upgrade head`, the database contains exactly one table, `alembic_version`. That is Alembic's own bookmark recording which chapter of the history book has been applied. **This is intentional:** no business tables are created before their design is agreed in Sprint 2+.
+### Why separate *membership*, *contact* and *lead* tables?
+
+- **Membership:** a person can work in several organizations with a different role in each, e.g. Owner of their own startup and Member of a client's workspace. A single `organization_id` column on `users` could not express that. The membership row is the "employee badge" for one building.
+- **Lead vs. contact:** a *lead* is "someone who might buy", often captured from a web form before anyone has spoken to them, and it may be junk. A *contact* is "a person we have a real relationship with". Keeping them apart keeps the contact list clean, and converting a lead **keeps** the lead row, so you can always see where a customer came from (first touch → revenue).
+- **Company vs. contact:** one company has many people. Contacts can also exist without a company (freelancers, unknown employer).
 
 ## 2. Key concepts in plain words
 
-- **Table**: a drawer in the filing cabinet (e.g. `companies`).
-- **Row**: one folder in that drawer (one company).
-- **Column**: a labelled field on every folder (name, domain, created date).
-- **Primary key**: the unique number on each folder.
-- **Foreign key**: a note in one folder pointing to another folder ("this contact works at company #42").
-- **Index**: the tabs on the drawer that let you find folders fast without flipping through every one.
-- **Migration**: a written instruction for changing the cabinet layout ("add a drawer called contacts"), saved so every copy of the cabinet can be changed the same way.
+- **Table**: a drawer in the filing cabinet (e.g. `companies`). **Row**: one folder. **Column**: a labelled field on every folder.
+- **Primary key**: the unique number on each folder (a UUID here: random, so ids cannot be guessed or counted).
+- **Foreign key**: a note in one folder pointing to another ("this contact works at company #42"). The database refuses notes that point at nothing.
+- **Unique constraint**: "no two folders may have the same X", e.g. two companies with the same domain in one organization.
+- **Index**: the tabs on the drawer that make finding folders fast.
+- **Migration**: a written instruction for changing the cabinet layout, saved so every copy of the cabinet changes the same way.
 
-## 3. Connection management
+## 3. Tenant isolation (how organization A never sees organization B's data)
 
-- **Async engine (asyncpg)**: the API can wait for many database answers at once without blocking.
-- **Pool**: `DATABASE_POOL_SIZE` (default 5) kept-open connections + `DATABASE_MAX_OVERFLOW` (default 10) temporary extras. `pool_pre_ping` silently replaces connections the server has dropped.
-- **Sessions**: `get_db_session` gives each request its own session, rolls back on error, and always closes it.
-- **Timeouts**: connection attempts time out after `DATABASE_CONNECT_TIMEOUT_SECONDS`; the readiness check gives up after `READINESS_TIMEOUT_SECONDS`.
-- **Shutdown**: the pool is disposed in the FastAPI lifespan, so connections close cleanly.
+REVNEX uses a **shared database with a shared schema**: every business row carries `organization_id`. There are three layers of protection:
 
-## 4. Migrations
+1. **Request layer:** the tenant-context dependency verifies the user's *active membership* in the organization named by the request, and the permission the endpoint needs (see [api-documentation.md](api-documentation.md#2-organization-context-multi-tenancy)).
+2. **Query layer:** all CRM queries go through `OrganizationRepository` (`app/db/repository.py`). It is constructed with one organization id and adds `WHERE organization_id = :org` to every query. It has no "fetch by id from any organization" method, so another tenant's id simply returns nothing (→ 404).
+3. **Database layer: composite foreign keys.** Links between records include the organization id, so PostgreSQL itself refuses cross-tenant links even if application code had a bug:
+
+   | Constraint | Meaning |
+   |---|---|
+   | `contacts (organization_id, company_id) → companies (organization_id, id)` | A contact's company must be in the same organization |
+   | `leads (organization_id, company_id) → companies (organization_id, id)` | Same for leads |
+   | `leads (organization_id, contact_id) → contacts (organization_id, id)` | A lead's contact must be in the same organization |
+   | `contacts/leads (organization_id, owner_user_id) → organization_memberships (organization_id, user_id)` | A record's owner must be a member of that organization |
+
+   The integration test `test_database_rejects_cross_tenant_links_even_without_the_api` inserts such rows directly and proves PostgreSQL rejects them.
+
+### Why not PostgreSQL Row-Level Security (RLS) yet?
+
+RLS ("each row has a lock; the database only shows rows whose `organization_id` matches the current session setting") was considered and **deliberately not enabled in Sprint 2**:
+
+- The app currently connects as the database **owner/superuser** created by the Docker image, and **superusers always bypass RLS**. Policies would look like protection while protecting nothing.
+- Doing it properly needs a separate, non-owner application role (`revnex_app`) for the API, a migration role for Alembic, `FORCE ROW LEVEL SECURITY`, and a per-transaction `SET LOCAL app.organization_id` that works correctly with SQLAlchemy's connection pool, plus tests for all of it.
+
+This is recorded as planned hardening (see [roadmap.md](roadmap.md)). The three layers above are in place and tested today.
+
+## 4. Conventions
+
+| Convention | Choice |
+|---|---|
+| Primary keys | UUID, generated in Python (`uuid4`) with a `gen_random_uuid()` server default |
+| Timestamps | `created_at`, `updated_at` as `TIMESTAMPTZ` (UTC), set by the database |
+| Enumerations | `VARCHAR` + `CHECK` constraint (adding a value is one small migration) |
+| Money | `NUMERIC(18,2)` + ISO-4217 currency, never floats |
+| Emails, domains | Normalized (lower-case, trimmed; domains without scheme/`www.`/path) before storage |
+| Names of constraints | Naming convention in `app/db/base.py`, e.g. `uq_companies_organization_id_domain`, `fk_contacts_company_same_org` |
+| Deletes | Hard deletes in Sprint 2. Deleting a company/contact unlinks children (`SET NULL` in the service). Removing a member unassigns their records. |
+
+## 5. Connection management
+
+- **Async engine (asyncpg)** with a pool: `DATABASE_POOL_SIZE` (5) + `DATABASE_MAX_OVERFLOW` (10), `pool_pre_ping`.
+- **One session per request** (`get_db_session`). Services `commit()` at the end of a unit of work; any exception before that rolls everything back. Lead conversion and registration rely on this for atomicity.
+- **Row locks** (`SELECT … FOR UPDATE`) where races matter: refresh-token rotation, the "last owner" check, lead conversion, reset tokens.
+- **Timeouts:** connect (`DATABASE_CONNECT_TIMEOUT_SECONDS`) and readiness (`READINESS_TIMEOUT_SECONDS`).
+
+## 6. Migrations
 
 ```powershell
 cd backend
 .\.venv\Scripts\Activate.ps1
 
 alembic upgrade head                                  # apply all migrations (safe to repeat)
-alembic current                                       # which revision is the DB on?
+alembic current                                       # should print: 0002 (head)
 alembic history                                       # list all revisions
-alembic revision --autogenerate -m "add companies"    # generate a new migration from model changes
-alembic downgrade -1                                  # undo the last migration (dev only!)
+alembic check                                         # fails if models changed without a migration
+alembic revision --autogenerate -m "add opportunities"  # generate a new migration from model changes
 alembic upgrade head --sql                            # print the SQL without running it
 ```
 
-### How to add a table (future sprints)
+> ⚠️ `alembic downgrade` on `0002` **drops the Sprint 2 tables and their data**. Only run it against a disposable database (CI and the `revnex_test` database do this to prove migrations are reversible).
 
-1. Create the model in `app/modules/<module>/models.py`, inheriting from `app.db.base.Base`.
-2. Import that module in `app/db/models.py` (otherwise autogenerate won't see it).
-3. `alembic revision --autogenerate -m "add <thing>"`
-4. **Read the generated file.** Autogenerate is a helpful draft, not gospel (it misses renames, for example).
-5. `alembic upgrade head`, then test `alembic downgrade -1` and `alembic upgrade head` again.
+### How to add a table
+
+1. Create the model in `app/modules/<module>/models.py`. Business tables inherit `OrganizationScopedMixin` (adds `organization_id`).
+2. Import the module in `app/db/models.py` (otherwise autogenerate won't see it).
+3. `alembic revision --autogenerate -m "…"`, then **read the generated file**: autogenerate is a draft, not gospel.
+4. `alembic upgrade head`; on the **test** database also run `alembic downgrade -1` and `alembic upgrade head`.
+5. `alembic check` must say "No new upgrade operations detected".
 6. Commit the model and the migration together.
 
 ### Rules
 
-- The app **never** creates tables at startup. Alembic is the only way the schema changes.
-- In deployments, migrations run as a **separate step** (`migrate` service) before the new app version starts.
-- Never edit a migration that has already been applied to a shared database. Write a new one instead.
-- Constraint names are generated by the naming convention in `base.py` (e.g. `pk_companies`, `fk_contacts_company_id_companies`), so they stay stable across environments.
+- The app **never** creates tables at startup; Alembic is the only way the schema changes.
+- In deployments, migrations run as a separate step (`migrate` service) before the new app version starts.
+- Never edit a migration that has already been applied to a shared database; write a new one.
 
-## 5. Multi-tenancy plan (Sprint 2)
+## 7. Test database
 
-A **tenant** is one customer organization using REVNEX. Tenant A must never see tenant B's data.
-
-**Chosen approach: shared database, shared schema, `tenant_id` on every business row.** It is the simplest model to operate and scales well for B2B SaaS.
-
-Planned rules:
-
-1. Every business table has `tenant_id UUID NOT NULL REFERENCES tenants(id)` with an index.
-2. Unique constraints include `tenant_id` (e.g. `UNIQUE (tenant_id, domain)` on companies).
-3. Repositories always filter by the tenant from the authenticated request. There will be no "unscoped" query helpers.
-4. **Defense in depth:** PostgreSQL Row-Level Security (RLS) policies keyed on a per-transaction `app.tenant_id` setting, so even a forgotten filter cannot leak data.
-5. Tests that prove one tenant cannot read another tenant's rows.
-
-### Planned conventions for all tables
-
-| Convention | Choice |
-|---|---|
-| Primary keys | UUID (`gen_random_uuid()`, built into PostgreSQL 13+) |
-| Timestamps | `created_at`, `updated_at` as `TIMESTAMPTZ`, UTC |
-| Soft delete | `deleted_at` only where business rules need it |
-| Names | `snake_case`, plural table names |
-| Money | `NUMERIC(18,2)` + ISO currency code, never floats |
-
-### Planned core entities (indicative)
-
-`tenants`, `users`, `memberships` (Sprint 2) → `companies`, `contacts`, `leads` (Sprint 3) → `opportunities`, `pipeline_stages`, `activities` (Sprint 4) → `integrations`, `sync_runs`, `raw_events` (Sprint 5) → `health_scores`, `risk_signals`, `renewals` (Sprint 9).
+Integration tests use a **separate database, `revnex_test`**, in the same Docker PostgreSQL. The fixtures **refuse to run unless the database name ends in `_test`**, because they empty every table between tests. They apply the real Alembic migrations (never `create_all`). See [development-guide.md](development-guide.md#6-testing-and-code-quality).

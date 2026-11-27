@@ -5,3 +5,5 @@ pytest-asyncio==1.5.0
 httpx==0.28.1
 ruff==0.17.6
 mypy==2.4.1
+# Time-zone database for Windows (Alembic stamps revisions in UTC).
+tzdata==2026.6

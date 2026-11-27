@@ -9,10 +9,22 @@ from enum import StrEnum
 from functools import lru_cache
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, PostgresDsn, RedisDsn, SecretStr, field_validator, model_validator
+from pydantic import (
+    AnyHttpUrl,
+    Field,
+    PostgresDsn,
+    RedisDsn,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app import __version__
+
+# OWASP Password Storage Cheat Sheet minimum for Argon2id.
+_OWASP_MIN_MEMORY_KIB = 19456
+_OWASP_MIN_TIME_COST = 2
 
 
 class Environment(StrEnum):
@@ -66,6 +78,45 @@ class Settings(BaseSettings):
     # --- Readiness ---------------------------------------------------------
     readiness_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
 
+    # --- Authentication: JWT access tokens ----------------------------------
+    # Required, no fallback. Generate with:
+    #   python -c "import secrets; print(secrets.token_urlsafe(48))"
+    jwt_secret_key: SecretStr = Field(min_length=32)
+    jwt_algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"
+    jwt_issuer: str = "revnex"
+    jwt_audience: str = "revnex-api"
+    access_token_ttl_minutes: int = Field(default=15, ge=1, le=60)
+
+    # --- Authentication: refresh tokens / sessions --------------------------
+    refresh_token_ttl_days: int = Field(default=14, ge=1, le=90)
+    # A login session can be refreshed for at most this long, then the user
+    # must sign in again even if they were active the whole time.
+    session_max_age_days: int = Field(default=30, ge=1, le=365)
+    # Secure=true means the browser only sends the cookie over HTTPS. Must be
+    # true outside local development.
+    auth_cookie_secure: bool = True
+    auth_cookie_samesite: Literal["strict", "lax"] = "strict"
+
+    # --- Passwords -----------------------------------------------------------
+    # Argon2id cost parameters. Defaults follow the argon2-cffi / RFC 9106
+    # low-memory profile. Values below OWASP's floor are only allowed in tests.
+    password_hash_time_cost: int = Field(default=3, ge=1, le=10)
+    password_hash_memory_kib: int = Field(default=65536, ge=1024, le=1048576)
+    password_hash_parallelism: int = Field(default=4, ge=1, le=16)
+    password_reset_ttl_minutes: int = Field(default=30, ge=5, le=1440)
+
+    # --- Email ---------------------------------------------------------------
+    # "disabled": no email is sent (and the API says so honestly).
+    # "dev_outbox": messages are kept in memory and readable at
+    #               GET /api/v1/dev/outbox. Development/test only.
+    email_backend: Literal["disabled", "dev_outbox"] = "disabled"
+    # Used to build links in emails (e.g. the password-reset page).
+    frontend_base_url: AnyHttpUrl = AnyHttpUrl("http://localhost:5173")
+
+    # --- Rate limiting (sensitive auth endpoints) ---------------------------
+    auth_rate_limit_attempts: int = Field(default=10, ge=1, le=10000)
+    auth_rate_limit_window_seconds: int = Field(default=300, ge=1, le=86400)
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_cors_origins(cls, value: object) -> object:
@@ -103,6 +154,22 @@ class Settings(BaseSettings):
                 raise ValueError("DEBUG must be false in production.")
             if self.database_echo:
                 raise ValueError("DATABASE_ECHO must be false in production (it logs SQL).")
+        local = self.environment in (Environment.DEVELOPMENT, Environment.TEST)
+        if not local:
+            if not self.auth_cookie_secure:
+                raise ValueError("AUTH_COOKIE_SECURE must be true outside development/test.")
+            if self.jwt_secret_key.get_secret_value().startswith("replace-with"):
+                raise ValueError("JWT_SECRET_KEY is still the placeholder from .env.example.")
+        if self.email_backend == "dev_outbox" and not local:
+            raise ValueError("EMAIL_BACKEND=dev_outbox is only allowed in development/test.")
+        if self.environment is not Environment.TEST and (
+            self.password_hash_memory_kib < _OWASP_MIN_MEMORY_KIB
+            or self.password_hash_time_cost < _OWASP_MIN_TIME_COST
+        ):
+            raise ValueError(
+                "Argon2 cost is below the OWASP minimum (19 MiB memory, time cost 2); "
+                "weaker values are only allowed when ENVIRONMENT=test."
+            )
         return self
 
     @property

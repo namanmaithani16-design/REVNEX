@@ -6,8 +6,9 @@ endpoints through dependency injection, which makes it easy to replace in tests.
 """
 
 from collections.abc import AsyncIterator
+from typing import Annotated
 
-from fastapi import Request
+from fastapi import Depends, Request
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -67,6 +68,13 @@ def get_database(request: Request) -> Database:
 
 
 async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
-    """FastAPI dependency: one ``AsyncSession`` per request, cleaned up afterwards."""
+    """FastAPI dependency: one ``AsyncSession`` per request, cleaned up afterwards.
+
+    Services call ``await session.commit()`` at the end of a unit of work; an
+    exception before that rolls everything back.
+    """
     async for session in get_database(request).session():
         yield session
+
+
+DbSession = Annotated[AsyncSession, Depends(get_db_session)]

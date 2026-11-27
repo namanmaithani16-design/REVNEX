@@ -35,6 +35,9 @@ def _isolate_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     monkeypatch.chdir(tmp_path)  # no .env file in the working directory
 
 
+TEST_JWT_SECRET = "test-only-jwt-secret-0123456789-abcdefghijklmnop"
+
+
 def make_settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "environment": Environment.TEST,
@@ -43,6 +46,17 @@ def make_settings(**overrides: object) -> Settings:
         "log_format": "console",
         "readiness_timeout_seconds": 2.0,
         "database_connect_timeout_seconds": 1.0,
+        "jwt_secret_key": TEST_JWT_SECRET,
+        # The test client talks plain http://, so the cookie cannot be Secure.
+        "auth_cookie_secure": False,
+        # Still Argon2id, with minimal cost so the suite stays fast
+        # (only allowed when ENVIRONMENT=test; see config validation).
+        "password_hash_time_cost": 1,
+        "password_hash_memory_kib": 1024,
+        "password_hash_parallelism": 1,
+        "email_backend": "dev_outbox",
+        # Rate limiting has dedicated tests; other tests must not trip it.
+        "auth_rate_limit_attempts": 10_000,
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[call-arg]

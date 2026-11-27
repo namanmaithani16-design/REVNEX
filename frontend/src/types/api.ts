@@ -1,0 +1,224 @@
+/** TypeScript mirrors of the backend schemas (backend/app/modules/<module>/schemas.py). */
+
+export interface Page<T> {
+  items: T[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface MessageResponse {
+  message: string
+}
+
+// --- identity -----------------------------------------------------------------
+
+export interface User {
+  id: string
+  email: string
+  first_name: string
+  last_name: string
+  is_active: boolean
+  is_verified: boolean
+  created_at: string
+  last_login_at: string | null
+}
+
+export interface AuthTokenResponse {
+  access_token: string
+  token_type: 'bearer'
+  expires_in: number
+  user: User
+}
+
+export type OrganizationRole = 'owner' | 'admin' | 'manager' | 'member'
+export type MembershipStatus = 'active' | 'invited' | 'suspended'
+
+export interface MembershipSummary {
+  membership_id: string
+  organization_id: string
+  organization_name: string
+  organization_slug: string
+  role: OrganizationRole
+  status: MembershipStatus
+  permissions: string[]
+}
+
+export interface MeResponse {
+  user: User
+  memberships: MembershipSummary[]
+}
+
+export type EmailDelivery = 'disabled' | 'dev_outbox'
+
+export interface ForgotPasswordResponse {
+  message: string
+  delivery: EmailDelivery
+}
+
+export interface OutboxMessage {
+  to: string
+  subject: string
+  body: string
+  created_at: string
+}
+
+export interface RegisterInput {
+  email: string
+  password: string
+  first_name: string
+  last_name: string
+  organization_name: string
+}
+
+// --- organizations ----------------------------------------------------------------
+
+export interface Organization {
+  id: string
+  name: string
+  slug: string
+  description: string | null
+  website: string | null
+  industry: string | null
+  company_size: string | null
+  country: string | null
+  timezone: string
+  logo_url: string | null
+  is_active: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface OrganizationMembershipView {
+  organization: Organization
+  membership_id: string
+  role: OrganizationRole
+  status: MembershipStatus
+  permissions: string[]
+}
+
+export interface Member {
+  membership_id: string
+  user_id: string
+  email: string
+  first_name: string
+  last_name: string
+  role: OrganizationRole
+  status: MembershipStatus
+  joined_at: string | null
+  created_at: string
+}
+
+export interface AuditEvent {
+  id: string
+  event_type: string
+  actor_user_id: string | null
+  resource_type: string | null
+  resource_id: string | null
+  metadata: Record<string, unknown>
+  created_at: string
+}
+
+// --- CRM ----------------------------------------------------------------------------
+
+export type CompanyLifecycleStage = 'prospect' | 'customer' | 'former_customer'
+
+export interface Company {
+  id: string
+  organization_id: string
+  name: string
+  domain: string | null
+  website: string | null
+  industry: string | null
+  employee_count: number | null
+  /** Decimal serialized as a string, e.g. "1250000.50". */
+  annual_revenue: string | null
+  annual_revenue_currency: string
+  country: string | null
+  state: string | null
+  city: string | null
+  description: string | null
+  linkedin_url: string | null
+  lifecycle_stage: CompanyLifecycleStage
+  created_by_user_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type ContactLifecycleStage = 'lead' | 'prospect' | 'customer' | 'former_customer'
+
+export interface Contact {
+  id: string
+  organization_id: string
+  company_id: string | null
+  first_name: string
+  last_name: string
+  email: string | null
+  phone: string | null
+  job_title: string | null
+  department: string | null
+  linkedin_url: string | null
+  lifecycle_stage: ContactLifecycleStage
+  owner_user_id: string | null
+  created_by_user_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type LeadStatus = 'new' | 'contacted' | 'qualified' | 'disqualified' | 'converted'
+export type LeadSource =
+  | 'website'
+  | 'referral'
+  | 'linkedin'
+  | 'outbound'
+  | 'event'
+  | 'import'
+  | 'other'
+export type LeadRating = 'hot' | 'warm' | 'cold'
+
+export interface Lead {
+  id: string
+  organization_id: string
+  company_id: string | null
+  contact_id: string | null
+  first_name: string
+  last_name: string
+  email: string | null
+  phone: string | null
+  job_title: string | null
+  company_name: string | null
+  source: LeadSource
+  status: LeadStatus
+  rating: LeadRating | null
+  owner_user_id: string | null
+  notes: string | null
+  created_by_user_id: string | null
+  converted_at: string | null
+  converted_by_user_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface LeadConvertInput {
+  contact_id?: string
+  company_id?: string
+  create_company?: { name: string; domain?: string; website?: string }
+}
+
+export interface LeadConvertResponse {
+  lead: Lead
+  contact: Contact
+  company: Company | null
+  created_contact: boolean
+  created_company: boolean
+}
+
+export interface DashboardSummary {
+  companies_total: number
+  companies_by_stage: Record<string, number>
+  contacts_total: number
+  leads_total: number
+  leads_open: number
+  leads_by_status: Record<string, number>
+  active_members: number
+}

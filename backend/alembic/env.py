@@ -19,6 +19,11 @@ target_metadata = metadata
 
 
 def _database_url() -> str:
+    # Tests run migrations programmatically against a disposable database and
+    # pass its URL in config.attributes; everything else uses DATABASE_URL.
+    override = config.attributes.get("database_url")
+    if override:
+        return str(override)
     return get_settings().database_url.get_secret_value()
 
 

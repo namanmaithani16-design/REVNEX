@@ -1,13 +1,15 @@
 """Model registry for Alembic autogenerate.
 
 Alembic can only detect tables whose model classes have been imported. When a
-business module adds models (Sprint 2+), import them here, for example:
-
-    from app.modules.tenants import models as tenants_models  # noqa: F401
-
-Sprint 1 intentionally defines no business tables.
+business module adds models, import its ``models`` module here.
 """
 
 from app.db.base import Base
+from app.modules.audit import models as audit_models  # noqa: F401
+from app.modules.companies import models as companies_models  # noqa: F401
+from app.modules.contacts import models as contacts_models  # noqa: F401
+from app.modules.identity import models as identity_models  # noqa: F401
+from app.modules.leads import models as leads_models  # noqa: F401
+from app.modules.organizations import models as organizations_models  # noqa: F401
 
 metadata = Base.metadata

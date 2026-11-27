@@ -6,94 +6,293 @@ The API is the *messenger* between the REVNEX frontend (and, later, integrations
 
 When the backend is running (and `DOCS_ENABLED=true`):
 
-- **Swagger UI**: http://localhost:8000/docs (click "Try it out" to call endpoints)
+- **Swagger UI**: http://localhost:8000/docs. Click **Authorize**, paste an access token, then "Try it out".
 - **ReDoc**: http://localhost:8000/redoc
-- **OpenAPI schema**: http://localhost:8000/openapi.json (machine-readable contract)
+- **OpenAPI schema**: http://localhost:8000/openapi.json (the machine-readable contract, generated from the code)
 
 Set `DOCS_ENABLED=false` to hide all three in production.
 
 ## Versioning
 
-Business endpoints live under **`/api/v1`**. If we ever need breaking changes, they will go under `/api/v2` while v1 keeps working.
+All endpoints live under **`/api/v1`**. Breaking changes would go under `/api/v2` while v1 keeps working.
 
-## Endpoints (Sprint 1)
+---
 
-### `GET /`: service information
+## 1. Authentication
 
+### How it works (in plain words)
+
+Think of a theme park:
+
+- The **access token** is a *wristband*: you show it at every ride (every API call) and it is only valid for **15 minutes**. If someone steals it, it soon becomes useless.
+- The **refresh token** is the *ticket in your locker*: you never carry it around. When the wristband expires, the browser quietly swaps the ticket for a new wristband **and a new ticket** (rotation). Each ticket works **once**.
+- If an old ticket is ever used again, someone copied it, so the park **cancels the whole visit** (every ticket and wristband of that session). This is *reuse detection*.
+
+| | Access token | Refresh token |
+|---|---|---|
+| Format | Signed JWT (HS256 by default) | 256 random bits (opaque) |
+| Lifetime | `ACCESS_TOKEN_TTL_MINUTES` (15) | `REFRESH_TOKEN_TTL_DAYS` (14), and the session ends after `SESSION_MAX_AGE_DAYS` (30) at most |
+| Where the browser keeps it | In memory only (never `localStorage`) | `HttpOnly` cookie `revnex_refresh`: JavaScript cannot read it |
+| Sent as | `Authorization: Bearer <token>` | Cookie, only to `/api/v1/auth/*` |
+| Stored on the server | Not stored | Only its **SHA-256 hash** |
+
+**JWT claims:** `sub` (user id), `sid` (session id), `typ` (`access`), `jti` (unique id), `iat`, `nbf`, `exp`, `iss` (`revnex`), `aud` (`revnex-api`). The token proves **who** you are. It never says which organizations or roles you have; the server looks those up on every request.
+
+**Instant revocation:** every request loads the user and the session from the database. Logout, a password change, or refresh-token reuse makes an access token stop working immediately, without waiting for it to expire.
+
+**CSRF protection:** the cookie is `SameSite=Strict`, and the cookie endpoints (`/auth/refresh`, `/auth/logout`) also require the header `X-Requested-With: revnex-web`. A foreign website cannot add that header, because the CORS allow-list rejects its preflight request.
+
+### Endpoints
+
+| Method & path | Auth | Purpose | Success |
+|---|---|---|---|
+| `POST /auth/register` | none | Create a user, **their first organization** and an Owner membership, in one transaction | `201` tokens + cookie |
+| `POST /auth/login` | none | Sign in | `200` tokens + cookie |
+| `POST /auth/refresh` | cookie + CSRF header | New access token; rotates the cookie | `200` |
+| `POST /auth/logout` | cookie and/or bearer + CSRF header | Revoke this device's session, clear the cookie | `204` |
+| `GET /auth/me` | bearer | The user and **all** their memberships, with permissions | `200` |
+| `POST /auth/change-password` | bearer | Change password; signs out your *other* devices | `200` |
+| `POST /auth/forgot-password` | none | Request a reset email (same answer whether the account exists or not) | `202` |
+| `POST /auth/reset-password` | none | Set a new password with the emailed token; signs out every device | `200` |
+| `GET /dev/outbox` | none | **Development only** (exists only when `EMAIL_BACKEND=dev_outbox`) | `200` |
+
+**Register request**
 ```json
 {
-  "name": "REVNEX",
-  "description": "AI-Powered GTM Revenue Intelligence Platform",
-  "version": "0.1.0",
-  "environment": "development",
-  "docs_url": "/docs",
-  "health_url": "/api/v1/health"
+  "email": "ada@example.com",
+  "password": "a long passphrase 42",
+  "first_name": "Ada",
+  "last_name": "Lovelace",
+  "organization_name": "Analytical Engines"
 }
 ```
 
-### `GET /api/v1/health`: liveness
-
-"Is the API process running?" It never touches the database.
-
-`200 OK`
+**Token response** (register / login / refresh). The refresh token is **not** in the body:
 ```json
-{ "status": "ok", "service": "REVNEX", "version": "0.1.0", "timestamp": "2026-11-26T08:36:05.397915Z" }
+{
+  "access_token": "eyJhbGciOiJIUzI1NiIs…",
+  "token_type": "bearer",
+  "expires_in": 900,
+  "user": { "id": "…", "email": "ada@example.com", "first_name": "Ada", "last_name": "Lovelace",
+            "is_active": true, "is_verified": false, "created_at": "…", "last_login_at": "…" }
+}
 ```
+plus the header `Set-Cookie: revnex_refresh=…; HttpOnly; Path=/api/v1/auth; SameSite=strict; Secure`. `Secure` is set whenever `AUTH_COOKIE_SECURE=true`, which is required outside development.
 
-### `GET /api/v1/health/ready`: readiness
+**`GET /auth/me`**
+```json
+{
+  "user": { "id": "…", "email": "ada@example.com", "…": "…" },
+  "memberships": [
+    { "membership_id": "…", "organization_id": "…", "organization_name": "Analytical Engines",
+      "organization_slug": "analytical-engines", "role": "owner", "status": "active",
+      "permissions": ["companies:create", "companies:delete", "…"] }
+  ]
+}
+```
+`permissions` is a hint for the UI (to hide buttons). The API enforces permissions itself.
 
-"Can the API do real work?" It checks every dependency **at the same time**, each with a timeout (`READINESS_TIMEOUT_SECONDS`, default 3s):
+**Rules**
 
-| Check | How | When included |
+- Emails are trimmed and lower-cased; `Ada@Example.com` and `ada@example.com` are the same account.
+- Passwords: 10–128 characters and not trivially repetitive. Stored with **Argon2id**.
+- Login failures always say `Invalid email or password.` (code `invalid_credentials`), whether the email exists or not. A disabled account gets `403 account_disabled`, but only after the correct password was given.
+- Password-reset tokens expire after `PASSWORD_RESET_TTL_MINUTES` (30), work once, and only the newest one works. The link puts the token in the URL **fragment** (`/reset-password#token=…`), which browsers never send to servers.
+- **Email delivery:** no email provider is connected yet. With `EMAIL_BACKEND=disabled`, `/forgot-password` answers with `"delivery": "disabled"` and a message saying no email can be sent. With `dev_outbox` (development/test only), emails are kept in memory and shown at `GET /dev/outbox`.
+
+### Rate limits
+
+`/register`, `/login`, `/forgot-password` and `/reset-password` allow `AUTH_RATE_LIMIT_ATTEMPTS` (10) attempts per `AUTH_RATE_LIMIT_WINDOW_SECONDS` (300). Login and forgot-password are limited **per IP and per email address**. `/refresh` allows 10× that. `/change-password` is limited per user. When limited: `429 rate_limited` with a `Retry-After` header. Counters live in Redis (shared by all API processes) or in memory when Redis is not configured.
+
+---
+
+## 2. Organization context (multi-tenancy)
+
+A user can belong to several organizations. **Every request says which organization it acts on**, and the server verifies it:
+
+| Endpoints | Where the organization id goes |
+|---|---|
+| `/organizations/{organization_id}/…` | In the path |
+| `/companies`, `/contacts`, `/leads`, `/dashboard` | Header **`X-Organization-ID: <uuid>`** |
+
+For every such request the API:
+
+1. authenticates the user,
+2. loads **that user's membership in that organization**,
+3. requires the membership to be `active` (not `invited` or `suspended`),
+4. checks the permission the endpoint needs,
+5. filters every database query by that organization.
+
+The id sent by the client is only a request, never proof. If you are not a member, the answer is **404 "Organization not found."**, exactly as if it did not exist, so ids of other organizations cannot be probed. Record ids from another organization are likewise `404`, and using them in a body (e.g. `company_id`) gives `422 invalid_reference`.
+
+---
+
+## 3. Roles and permissions (RBAC)
+
+| Permission | Owner | Admin | Manager | Member |
+|---|:-:|:-:|:-:|:-:|
+| View organization, members, companies, contacts, leads | ✅ | ✅ | ✅ | ✅ |
+| Create leads and contacts; convert leads | ✅ | ✅ | ✅ | ✅ |
+| Update leads/contacts they own or created | ✅ | ✅ | ✅ | ✅ |
+| Update **any** lead/contact; delete leads/contacts | ✅ | ✅ | ✅ | ❌ |
+| Assign records to other people | ✅ | ✅ | ✅ | ❌ |
+| Create and update companies | ✅ | ✅ | ✅ | ❌ |
+| Delete companies | ✅ | ✅ | ❌ | ❌ |
+| Edit organization settings; invite/suspend/remove members; change roles; read the audit log | ✅ | ✅ | ❌ | ❌ |
+| Grant or remove the **Owner** role (ownership transfer) | ✅ | ❌ | ❌ | ❌ |
+
+Protections that apply to everyone, including Owners:
+
+- **Nobody can change their own role or status** (`403 self_modification`).
+- An organization always keeps **at least one active Owner** (`409 last_owner`).
+- Only the invited person can accept an invitation.
+- There is **no platform "super admin"** that can be obtained through registration or the API.
+
+Missing permission: `403 permission_denied` with `details.required_permission`.
+
+---
+
+## 4. Organizations and members
+
+| Method & path | Permission | Purpose |
 |---|---|---|
-| `database` | `SELECT 1` on PostgreSQL | Always |
-| `redis` | `PING` (expects `PONG`) | Only when `REDIS_URL` is set |
+| `POST /organizations` | signed in | Create an organization; you become its Owner |
+| `GET /organizations` | signed in | Your organizations, including pending invitations |
+| `GET /organizations/{id}` | `organization:read` | Organization settings |
+| `PATCH /organizations/{id}` | `organization:update` | Update name, website, industry, size, country, time zone… |
+| `GET /organizations/{id}/members` | `members:read` | Members with role and status |
+| `POST /organizations/{id}/members` | `members:manage` | Invite an **existing** REVNEX user by email (`{"email","role"}`) |
+| `PATCH /organizations/{id}/members/{membership_id}` | `members:manage` | Change `role` and/or `status` (`active`/`suspended`) |
+| `DELETE /organizations/{id}/members/{membership_id}` | `members:manage`, or your own membership (= leave) | Remove a member; their records become unassigned |
+| `POST /organizations/{id}/invitation/accept` | the invited user | Accept a pending invitation |
+| `GET /organizations/{id}/audit-events` | `audit:read` | Audit trail, newest first (paginated) |
 
-`200 OK` when every check passes:
-```json
-{ "status": "ready", "checks": { "database": "ok", "redis": "ok" }, "timestamp": "…" }
+> Invitations only work for people who already have an account, because invitation **emails** need an email provider, which is not connected yet.
+
+---
+
+## 5. Companies, contacts and leads
+
+All are scoped by `X-Organization-ID`.
+
+| Resource | List / create | Read / update / delete |
+|---|---|---|
+| Companies | `GET`, `POST /companies` | `GET`, `PATCH`, `DELETE /companies/{id}` |
+| Contacts | `GET`, `POST /contacts` | `GET`, `PATCH`, `DELETE /contacts/{id}` |
+| Leads | `GET`, `POST /leads` | `GET`, `PATCH`, `DELETE /leads/{id}` |
+| Lead conversion | | `POST /leads/{id}/convert` |
+| Dashboard | `GET /dashboard/summary` | |
+
+`PATCH` changes only the fields you send. Sending `null` clears an optional field, but required fields (e.g. `name`) cannot be null.
+
+### Lists: pagination, search, filters, sorting
+
+```
+GET /api/v1/companies?page=2&page_size=25&q=acme&lifecycle_stage=customer&country=US&sort=-created_at
 ```
 
-`503 Service Unavailable` when any check fails:
 ```json
-{ "status": "not_ready", "checks": { "database": "ok", "redis": "unavailable" }, "timestamp": "…" }
+{ "items": [ { "id": "…", "name": "Acme", "…": "…" } ], "total": 42, "page": 2, "page_size": 25 }
 ```
 
-The response never includes hostnames, ports, usernames or driver error messages. The server log records only the error *type* (e.g. `TimeoutError`).
+| | Companies | Contacts | Leads |
+|---|---|---|---|
+| `q` searches | name, domain | full name, email | full name, email, company name |
+| Filters | `industry` (case-insensitive), `country`, `lifecycle_stage` | `company_id`, `owner_user_id`, `lifecycle_stage` | `status`, `source`, `rating`, `owner_user_id`, `company_id` |
+| `sort` values (`-` = descending) | `name` (default), `created_at`, `updated_at` | `last_name` (default), `created_at`, `updated_at` | `-created_at` (default), `created_at`, `updated_at`, `last_name` |
 
-## Error format
+`page_size` is 1–100 (default 25). `%` and `_` in `q` are matched literally.
 
-Every error uses the same envelope, so clients only need one parser:
+### Field rules
+
+- **Companies:** `domain` is normalized (`https://WWW.Acme.com/about` → `acme.com`) and derived from `website` when omitted. A domain is unique **within an organization** (`409 duplicate_company_domain` with `details.existing_company_id`); many companies may have no domain, and other organizations may use the same domain. `annual_revenue` is an exact decimal sent as a string (`"1250000.50"`) with `annual_revenue_currency` (ISO 4217, default `USD`). Lifecycle: `prospect`, `customer`, `former_customer`.
+- **Contacts:** email is normalized and unique within an organization (`409 duplicate_contact_email`). `company_id` must be a company of the same organization. Lifecycle: `lead`, `prospect`, `customer`, `former_customer`.
+- **Leads:** `source` is one of `website, referral, linkedin, outbound, event, import, other`. `status` is one of `new, contacted, qualified, disqualified, converted`, but `converted` can only be reached through `/convert`. `rating` is one of `hot`, `warm`, `cold`. The owner defaults to the creator; assigning it to someone else needs `records:assign`, and that person must be an active member.
+- **Deleting** a company keeps its contacts and leads but unlinks them. Deleting a contact unlinks its leads. Removing a member unassigns their records.
+
+### Lead conversion
+
+`POST /leads/{id}/convert` runs **in one database transaction**: either everything happens, or nothing does.
 
 ```json
 {
-  "error": {
-    "code": "not_found",
-    "message": "Not Found",
-    "request_id": "72ecd4ecc9ee4a0da06bde455944d457"
-  }
+  "contact_id": null,
+  "company_id": null,
+  "create_company": { "name": "Prospect IO", "domain": "prospect.io" }
 }
 ```
 
-| HTTP | `code` | When |
+| Field | Meaning |
+|---|---|
+| `contact_id` | Link an existing contact. Otherwise a new contact is created from the lead. |
+| `company_id` | Link an existing company |
+| `create_company` | Create a new company (needs `companies:create`) |
+| *(neither company field)* | Keep the lead's current company, if any |
+
+Response: `{ "lead", "contact", "company", "created_contact", "created_company" }`. The lead is **kept** with status `converted`, `converted_at`, `converted_by_user_id`, `contact_id`, `company_id`.
+
+**No silent merging:** if a contact with the lead's email, or a company with the new domain, already exists, the API answers `409` with `details.existing_contact_id` / `existing_company_id`. The client then re-sends with `contact_id` / `company_id` to link them explicitly. Already-converted leads (`409 lead_already_converted`) and disqualified leads (`409 lead_disqualified`) cannot be converted.
+
+### Dashboard
+
+`GET /dashboard/summary` returns **real counts** for the selected organization:
+```json
+{ "companies_total": 12, "companies_by_stage": {"prospect": 9, "customer": 3},
+  "contacts_total": 30, "leads_total": 18, "leads_open": 11,
+  "leads_by_status": {"new": 6, "contacted": 3, "qualified": 2, "converted": 7}, "active_members": 4 }
+```
+
+---
+
+## 6. System endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /` | Service information |
+| `GET /api/v1/health` | Liveness: is the process alive? Never touches dependencies |
+| `GET /api/v1/health/ready` | Readiness: PostgreSQL `SELECT 1` and Redis `PING` (if configured), run concurrently with timeouts. `200` or `503` |
+
+---
+
+## 7. Error format
+
+Every error uses the same envelope:
+
+```json
+{ "error": { "code": "permission_denied", "message": "You do not have permission to perform this action.",
+             "request_id": "72ecd4ec…", "details": { "required_permission": "companies:delete" } } }
+```
+
+| HTTP | Common `code`s | When |
 |---|---|---|
-| 400 | `bad_request` | Generic invalid request (`AppError`) |
-| 404 | `not_found` | Unknown route or missing resource |
-| 405 | `method_not_allowed` | Wrong HTTP method |
-| 422 | `validation_error` | Input failed validation; `details` lists each field problem |
-| 500 | `internal_error` | Unexpected crash. Generic message only; the full stack trace goes to server logs |
+| 400 | `bad_request`, `organization_required`, `csrf_check_failed`, `invalid_reset_token`, `invalid_current_password` | Request cannot be processed as sent |
+| 401 | `not_authenticated`, `invalid_token`, `token_expired`, `session_revoked`, `invalid_credentials`, `invalid_refresh_token`, `account_disabled` | Not signed in, or the token/session is no longer valid (header `WWW-Authenticate: Bearer`) |
+| 403 | `permission_denied`, `not_record_owner`, `membership_inactive`, `self_modification`, `account_disabled` | Signed in but not allowed |
+| 404 | `not_found`, `user_not_registered` | Does not exist **in your organization** |
+| 409 | `email_taken`, `slug_taken`, `duplicate_company_domain`, `duplicate_contact_email`, `last_owner`, `already_member`, `invitation_pending`, `lead_already_converted`, `lead_disqualified` | Clashes with existing data or state |
+| 422 | `validation_error` (with `details` per field), `invalid_reference` | Invalid input, or a referenced record is not in this organization |
+| 429 | `rate_limited` | Too many attempts; see `Retry-After` |
+| 500 | `internal_error` | Unexpected crash. The message is generic; the stack trace goes only to server logs |
 | 503 | `service_unavailable` | A dependency is down |
 
-`details` is omitted when empty.
+Validation errors never echo the submitted values back (so a password typed into the wrong field is not reflected).
 
-## Request IDs
+## 8. Request IDs, CORS
 
-Every response carries an **`X-Request-ID`** header (also in error bodies). Quote it when reporting a problem; it appears on every related log line. You can send your own `X-Request-ID` (letters, digits, `.`, `_`, `-`, max 64 chars); anything else is replaced with a generated ID.
+Every response carries **`X-Request-ID`** (also in error bodies and every log line). Browsers may call the API only from origins listed in `CORS_ORIGINS`. `*` is rejected at startup, because the API uses credentials (the refresh cookie). Allowed request headers: `Authorization`, `Content-Type`, `X-Request-ID`, `X-Organization-ID`, `X-Requested-With`.
 
-## CORS
+## 9. Example session (PowerShell + curl)
 
-Browsers may only call the API from origins listed in `CORS_ORIGINS` (comma-separated). Wildcard `*` is rejected at startup, because the API allows credentialed requests.
-
-## Authentication
-
-**Not implemented yet (Sprint 2).** Every Sprint 1 endpoint is public and returns no business data.
+```powershell
+$api = "http://localhost:8000/api/v1"
+# 1. Register (saves the refresh cookie in cookies.txt)
+curl.exe -s -c cookies.txt -H "Content-Type: application/json" -X POST "$api/auth/register" `
+  --data-raw '{\"email\":\"ada@example.com\",\"password\":\"a long passphrase 42\",\"first_name\":\"Ada\",\"last_name\":\"Lovelace\",\"organization_name\":\"Analytical Engines\"}'
+# 2. Copy access_token and the organization id (from GET /auth/me) into variables:
+$token = "<access_token>"; $org = "<organization_id>"
+# 3. Create a company in that organization
+curl.exe -s -H "Authorization: Bearer $token" -H "X-Organization-ID: $org" -H "Content-Type: application/json" `
+  -X POST "$api/companies" --data-raw '{\"name\":\"Acme\",\"website\":\"https://acme.com\"}'
+# 4. New access token from the cookie
+curl.exe -s -b cookies.txt -c cookies.txt -H "X-Requested-With: revnex-web" -X POST "$api/auth/refresh"
+```

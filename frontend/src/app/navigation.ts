@@ -19,7 +19,7 @@ export interface NavItem {
   label: string
   path: string
   icon: LucideIcon
-  /** True only when the screen is implemented. */
+  /** True only when the screen is implemented (its route is defined in routes.tsx). */
   available: boolean
   /** Sprint in docs/roadmap.md where this screen is planned. */
   plannedSprint: number
@@ -50,8 +50,8 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         label: 'Companies',
         path: '/companies',
         icon: Building2,
-        available: false,
-        plannedSprint: 3,
+        available: true,
+        plannedSprint: 2,
         description: 'Accounts you sell to, with firmographics and ownership.',
       },
       {
@@ -59,8 +59,8 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         label: 'Leads & Contacts',
         path: '/leads',
         icon: Users,
-        available: false,
-        plannedSprint: 3,
+        available: true,
+        plannedSprint: 2,
         description: 'People at those companies, from first touch through qualification.',
       },
       {
@@ -160,9 +160,9 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         label: 'Settings',
         path: '/settings',
         icon: Settings,
-        available: false,
+        available: true,
         plannedSprint: 2,
-        description: 'Workspace, users, roles and security settings.',
+        description: 'Organization, members, roles and account settings.',
       },
     ],
   },
