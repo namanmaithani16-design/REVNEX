@@ -1,0 +1,74 @@
+# REVNEX line-ending and file-type rules.
+#
+# Text files are stored in Git with LF line endings and checked out with LF
+# on every OS. This keeps files that go into Linux containers (Dockerfiles,
+# nginx.conf, Python, YAML) identical on Windows and Linux, and avoids
+# "whole file changed" diffs caused by CRLF/LF flips.
+#
+# Git auto-detects text vs binary for anything not listed; the explicit
+# rules below remove guesswork for the file types this project uses.
+
+# Default: let Git detect text files and normalize them to LF.
+* text=auto eol=lf
+
+# --- Source, config and docs (always text, LF) -----------------------------
+*.py         text eol=lf diff=python
+*.pyi        text eol=lf diff=python
+*.mako       text eol=lf
+*.ini        text eol=lf
+*.toml       text eol=lf
+*.cfg        text eol=lf
+*.txt        text eol=lf
+*.ts         text eol=lf
+*.tsx        text eol=lf
+*.js         text eol=lf
+*.jsx        text eol=lf
+*.mjs        text eol=lf
+*.cjs        text eol=lf
+*.json       text eol=lf
+*.css        text eol=lf diff=css
+*.html       text eol=lf diff=html
+*.svg        text eol=lf
+*.md         text eol=lf diff=markdown
+*.yml        text eol=lf
+*.yaml       text eol=lf
+*.conf       text eol=lf
+*.sql        text eol=lf
+*.sh         text eol=lf
+Dockerfile   text eol=lf
+*.dockerfile text eol=lf
+.dockerignore  text eol=lf
+.gitignore     text eol=lf
+.gitattributes text eol=lf
+.env.example   text eol=lf
+
+# Lockfile: text, but hide its huge diffs and don't try to merge it by hand.
+package-lock.json text eol=lf -diff merge=binary
+
+# --- Windows-only scripts keep CRLF ------------------------------------------
+*.ps1  text eol=crlf
+*.psm1 text eol=crlf
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+
+# --- Binary files: never convert line endings, never diff as text ----------
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.webp  binary
+*.ico   binary
+*.pdf   binary
+*.woff  binary
+*.woff2 binary
+*.ttf   binary
+*.otf   binary
+*.eot   binary
+*.zip   binary
+*.gz    binary
+*.tar   binary
+*.mp4   binary
+*.webm  binary
+*.mp3   binary
+*.db    binary
+*.sqlite binary

@@ -1,0 +1,108 @@
+# REVNEX local infrastructure (service definitions).
+#
+# Do not run this file directly. From the REPOSITORY ROOT run:
+#
+#   Mode 1 — databases only (run backend/frontend directly on Windows):
+#     docker compose up -d
+#
+#   Mode 2 — the full stack in containers:
+#     docker compose --profile app up -d --build
+#
+# The root compose.yaml includes this file and supplies the root .env file.
+# (`-f infrastructure/docker-compose.yml` alone would look for .env inside
+# infrastructure/ instead, so it also needs `--env-file .env`.)
+#
+# All published ports bind to 127.0.0.1 only, so nothing is reachable from
+# other machines on your network.
+
+name: revnex
+
+x-backend-environment: &backend-environment
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  LOG_FORMAT: json
+  # Inside Docker the database host is the service name "postgres" on port
+  # 5432 — not localhost:5433, which is only how Windows reaches it.
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-revnex}:${POSTGRES_PASSWORD:?not set. Create the root .env (Copy-Item .env.example .env) and run 'docker compose' from the repository root}@postgres:5432/${POSTGRES_DB:-revnex}
+  REDIS_URL: redis://redis:6379/0
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-revnex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?not set. Create the root .env (Copy-Item .env.example .env) and run 'docker compose' from the repository root}
+      POSTGRES_DB: ${POSTGRES_DB:-revnex}
+    ports:
+      # 5433 on the host avoids clashing with a locally installed PostgreSQL.
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Append-only file = Redis writes every change to disk in /data.
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # One-off job: applies database migrations, then exits.
+  migrate:
+    profiles: ["app"]
+    build:
+      context: ../backend
+    image: revnex-backend:local
+    command: ["alembic", "upgrade", "head"]
+    environment: *backend-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  backend:
+    profiles: ["app"]
+    build:
+      context: ../backend
+    image: revnex-backend:local
+    restart: unless-stopped
+    environment: *backend-environment
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    ports:
+      # Published for Swagger docs at http://localhost:8000/docs during development.
+      - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
+
+  frontend:
+    profiles: ["app"]
+    build:
+      context: ../frontend
+    image: revnex-frontend:local
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${FRONTEND_HOST_PORT:-3000}:8080"
+
+volumes:
+  postgres_data:
+  redis_data:

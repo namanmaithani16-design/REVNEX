@@ -1,0 +1,58 @@
+[project]
+name = "revnex-backend"
+version = "0.1.0"
+description = "REVNEX — AI-Powered GTM Revenue Intelligence Platform (backend API)"
+requires-python = ">=3.12"
+
+# Dependencies are pinned in requirements.txt / requirements-dev.txt.
+# This file holds tool configuration only.
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort (import ordering)
+    "B",    # flake8-bugbear (likely bugs)
+    "UP",   # pyupgrade (modern syntax)
+    "N",    # pep8-naming
+    "S",    # bandit (security)
+    "BLE",  # blind `except Exception` detection
+    "ASYNC",# async pitfalls
+    "RUF",  # ruff-specific rules
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]  # asserts and dummy test secrets are fine in tests
+"alembic/**" = ["N999"]
+
+[tool.ruff.lint.isort]
+# The local alembic/ folder would otherwise make ruff treat the library as first-party.
+known-third-party = ["alembic"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+files = ["app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: requires a real PostgreSQL database (set REVNEX_TEST_DATABASE_URL)",
+]

@@ -1,0 +1,16 @@
+# REVNEX — Docker Compose entry point. Run every command from this folder.
+#
+#   docker compose up -d                              # PostgreSQL + Redis
+#   docker compose --profile app up -d --build        # + migrate, backend, frontend
+#
+# Why this file exists: Compose reads variables such as POSTGRES_PASSWORD from
+# a `.env` file in the *project folder*. With `-f infrastructure/docker-compose.yml`
+# alone, that folder is `infrastructure/`, so the root `.env` was ignored.
+# This file makes the repository root the project folder and passes the root
+# `.env` to the real definitions in infrastructure/docker-compose.yml.
+
+name: revnex
+
+include:
+  - path: infrastructure/docker-compose.yml
+    env_file: .env

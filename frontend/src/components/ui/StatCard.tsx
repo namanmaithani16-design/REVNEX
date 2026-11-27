@@ -1,0 +1,28 @@
+import type { LucideIcon } from 'lucide-react'
+
+interface StatCardProps {
+  label: string
+  value: number
+  icon: LucideIcon
+  /** Explains where the number comes from, or why it is empty. */
+  hint: string
+}
+
+const numberFormat = new Intl.NumberFormat('en-US')
+
+export function StatCard({ label, value, icon: Icon, hint }: StatCardProps) {
+  return (
+    <article className="rounded-xl border border-navy-700 bg-navy-900/80 p-5 shadow-lg shadow-black/20">
+      <div className="flex items-start justify-between gap-3">
+        <h3 className="text-sm font-medium text-slate-400">{label}</h3>
+        <span className="rounded-lg bg-gradient-to-br from-blue-500/15 to-violet-500/15 p-2 ring-1 ring-inset ring-white/5">
+          <Icon aria-hidden="true" className="size-4 text-blue-300" />
+        </span>
+      </div>
+      <p className="mt-3 text-3xl font-semibold tracking-tight text-white tabular-nums">
+        {numberFormat.format(value)}
+      </p>
+      <p className="mt-1 text-xs text-slate-500">{hint}</p>
+    </article>
+  )
+}

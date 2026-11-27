@@ -1,0 +1,10 @@
+# REVNEX backend — runtime dependencies (pinned for reproducible builds).
+# Development / test tooling lives in requirements-dev.txt.
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+sqlalchemy[asyncio]==2.1.9
+alembic==1.20.1
+pydantic==2.14.4
+pydantic-settings==2.16.3
+asyncpg==0.32.0
+redis==8.2.0
