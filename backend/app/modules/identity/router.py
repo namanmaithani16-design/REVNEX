@@ -8,14 +8,24 @@ scoped to ``/api/v1/auth`` so it is not sent with any other request.
 
 CSRF
 ----
-The two endpoints that act on the cookie (refresh, logout) also require the
-header ``X-Requested-With: revnex-web``. Browsers only let a page add custom
-headers to cross-origin requests after a CORS preflight, which our explicit
-CORS allow-list rejects for foreign sites. Together with SameSite=Strict this
-blocks cross-site request forgery.
+The two endpoints that act on the cookie (refresh, logout) are protected by
+three independent checks:
+
+1. SameSite=Strict: browsers do not attach the cookie to cross-site requests.
+2. The header ``X-Requested-With: revnex-web``. Browsers only let a page add
+   custom headers to cross-origin requests after a CORS preflight, which our
+   explicit CORS allow-list rejects for foreign sites.
+3. When the browser sends ``Origin`` (or ``Sec-Fetch-Site``), it must be one
+   of CORS_ORIGINS (or same-origin).
+
+Login throttling
+----------------
+Besides the per-IP and per-email attempt limits, repeated FAILED sign-ins
+for one email temporarily block that account (``LoginFailureThrottle``).
 """
 
 import logging
+import uuid
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -24,8 +34,14 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.config import Settings, get_settings
 from app.core.email import EmailSender, get_email_sender
-from app.core.exceptions import AppError, AuthenticationError
-from app.core.rate_limit import RateLimiter, client_ip, enforce_rate_limit, get_rate_limiter
+from app.core.exceptions import AppError, AuthenticationError, PermissionDeniedError
+from app.core.rate_limit import (
+    LoginFailureThrottle,
+    RateLimiter,
+    client_ip,
+    enforce_rate_limit,
+    get_rate_limiter,
+)
 from app.db.session import Database, DbSession, get_database
 from app.modules.identity.dependencies import (
     CurrentAuthDep,
@@ -41,6 +57,8 @@ from app.modules.identity.schemas import (
     MeResponse,
     RegisterRequest,
     ResetPasswordRequest,
+    RevokeSessionsResponse,
+    SessionRead,
     UserRead,
 )
 from app.modules.identity.security import PasswordService, TokenService
@@ -105,10 +123,18 @@ def _token_response(
 
 
 def require_csrf_header(
+    request: Request,
+    settings: SettingsDep,
     x_requested_with: Annotated[str | None, Header(alias=CSRF_HEADER)] = None,
 ) -> None:
     if x_requested_with != CSRF_VALUE:
         raise AppError(f"Missing {CSRF_HEADER}: {CSRF_VALUE} header.", code="csrf_check_failed")
+    # Defence in depth: a browser always tells us where a request comes from.
+    origin = request.headers.get("origin")
+    if origin is not None and origin.rstrip("/") not in settings.cors_origins:
+        raise PermissionDeniedError("Request origin is not allowed.", code="origin_not_allowed")
+    if request.headers.get("sec-fetch-site") == "cross-site" and origin is None:
+        raise PermissionDeniedError("Cross-site request refused.", code="origin_not_allowed")
 
 
 def _service(
@@ -121,6 +147,17 @@ def _service(
 
 
 AuthServiceDep = Annotated[AuthService, Depends(_service)]
+
+
+def _login_throttle(limiter: LimiterDep, settings: SettingsDep) -> LoginFailureThrottle:
+    return LoginFailureThrottle(
+        limiter,
+        limit=settings.login_failure_limit,
+        window_seconds=settings.login_failure_window_seconds,
+    )
+
+
+LoginThrottleDep = Annotated[LoginFailureThrottle, Depends(_login_throttle)]
 
 
 async def _limit(limiter: RateLimiter, settings: Settings, scope: str, identity: str) -> None:
@@ -160,11 +197,23 @@ async def login(
     service: AuthServiceDep,
     settings: SettingsDep,
     limiter: LimiterDep,
+    throttle: LoginThrottleDep,
 ) -> AuthTokenResponse:
     # Per IP (one attacker, many accounts) and per account (many IPs, one account).
     await _limit(limiter, settings, "login:ip", client_ip(request))
     await _limit(limiter, settings, "login:email", data.email)
-    issued = await service.login(data, request.headers.get("user-agent"))
+    try:
+        await throttle.ensure_allowed(data.email)
+    except AppError:
+        logger.warning("Sign-in throttled after repeated failures")
+        await service.record_login_throttled()
+        raise
+    try:
+        issued = await service.login(data, request.headers.get("user-agent"))
+    except AuthenticationError:
+        await throttle.record_failure(data.email)
+        raise
+    await throttle.clear(data.email)
     return _token_response(response, settings, issued)
 
 
@@ -189,6 +238,9 @@ async def refresh(
         limit=settings.auth_rate_limit_attempts * 10,
         window_seconds=settings.auth_rate_limit_window_seconds,
     )
+    if not refresh_cookie:
+        # Nobody is signed in on this browser (different from a session that ended).
+        raise AuthenticationError("No refresh token.", code="refresh_token_missing")
     try:
         issued = await service.refresh(refresh_cookie)
     except AuthenticationError:
@@ -299,9 +351,12 @@ async def reset_password(
     service: AuthServiceDep,
     settings: SettingsDep,
     limiter: LimiterDep,
+    throttle: LoginThrottleDep,
 ) -> MessageResponse:
     await _limit(limiter, settings, "reset:ip", client_ip(request))
-    await service.reset_password(data)
+    email = await service.reset_password(data)
+    # Whoever proved control of the mailbox may sign in again right away.
+    await throttle.clear(email)
     return MessageResponse(message="Your password has been reset. Please sign in.")
 
 
@@ -326,3 +381,39 @@ async def change_password(
     await _limit(limiter, settings, "change-password:user", str(auth.user.id))
     await service.change_password(auth.user, auth.session_id, data)
     return MessageResponse(message="Password changed. Your other devices have been signed out.")
+
+
+@router.get(
+    "/sessions",
+    response_model=list[SessionRead],
+    summary="Your signed-in devices (active sessions)",
+    responses=_AUTH_ERRORS,
+)
+async def list_sessions(auth: CurrentAuthDep, service: AuthServiceDep) -> list[SessionRead]:
+    return await service.list_sessions(auth.user, auth.session_id)
+
+
+@router.delete(
+    "/sessions/{session_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Sign out one of your devices",
+    responses={404: {"description": "No such active session of yours"}, **_AUTH_ERRORS},
+)
+async def revoke_session(
+    session_id: uuid.UUID, auth: CurrentAuthDep, service: AuthServiceDep
+) -> Response:
+    await service.revoke_session(auth.user, session_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/sessions/revoke-others",
+    response_model=RevokeSessionsResponse,
+    summary="Sign out all your other devices",
+    responses=_AUTH_ERRORS,
+)
+async def revoke_other_sessions(
+    auth: CurrentAuthDep, service: AuthServiceDep
+) -> RevokeSessionsResponse:
+    revoked = await service.revoke_other_sessions(auth.user, auth.session_id)
+    return RevokeSessionsResponse(revoked=revoked)

@@ -1,9 +1,10 @@
-import { screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { AxiosError, AxiosHeaders } from 'axios'
-import { Route } from 'react-router'
+import { MemoryRouter, Route, Routes } from 'react-router'
 import { describe, expect, it, vi } from 'vitest'
 
+import { AuthContext } from '../../app/authContext'
 import { makeAuth, renderWithAuth } from '../../test/renderWithAuth'
 import { LoginPage } from './LoginPage'
 import { RegisterPage } from './RegisterPage'
@@ -21,6 +22,24 @@ function apiError(status: number, code: string, message: string) {
 const home = <Route path="/" element={<p>Home page</p>} />
 
 describe('LoginPage', () => {
+  it('explains why the user was signed out when the session ended', () => {
+    render(
+      <AuthContext value={makeAuth({ status: 'anonymous', sessionEnded: true })}>
+        <MemoryRouter initialEntries={[{ pathname: '/login', state: { sessionEnded: true } }]}>
+          <Routes>
+            <Route path="/login" element={<LoginPage />} />
+          </Routes>
+        </MemoryRouter>
+      </AuthContext>,
+    )
+    expect(screen.getByText(/your session has ended/i)).toBeInTheDocument()
+  })
+
+  it('shows no session message on a normal visit', () => {
+    renderWithAuth(<LoginPage />, { auth: makeAuth({ status: 'anonymous' }), path: '/login' })
+    expect(screen.queryByText(/your session has ended/i)).not.toBeInTheDocument()
+  })
+
   it('validates before calling the API', async () => {
     const auth = makeAuth({ status: 'anonymous' })
     renderWithAuth(<LoginPage />, { auth, path: '/login' })

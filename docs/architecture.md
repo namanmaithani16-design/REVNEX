@@ -134,7 +134,24 @@ Both clients are created once in `create_app()`, stored on `app.state`, and clos
 - **Tenant = organization.** Users and organizations are many-to-many through `organization_memberships` (role + status).
 - **Organization selection:** the user picks an organization in the switcher; the frontend sends its id in `X-Organization-ID` (or in the path for `/organizations/{id}`). The server re-verifies the membership on every request; the id is never trusted on its own.
 - **RBAC:** `modules/organizations/permissions.py` is the single table mapping roles (Owner ⊃ Admin ⊃ Manager ⊃ Member) to permissions. Endpoints declare the permission they need (`require_permission(Permission.COMPANIES_DELETE)`); no route compares role names. Resource-level rules ("Members edit only their own leads") live in `OrganizationContext.require_record_access`.
-- **Isolation in depth:** request checks, then organization-scoped repositories, then composite foreign keys in PostgreSQL. See [database-design.md](database-design.md#3-tenant-isolation-how-organization-a-never-sees-organization-bs-data).
+- **Isolation in depth:** request checks, then organization-scoped repositories, then composite foreign keys, then **PostgreSQL Row-Level Security** (Sprint 2.5). After verifying the membership, the API tells PostgreSQL the tenant for the current *transaction* (`app/db/tenancy.py`); the database then hides every other organization's rows even from a query that forgot its filter. The API connects as the restricted role `revnex_app` and refuses to run as a superuser/owner. See [database-design.md](database-design.md#3-tenant-isolation-how-organization-a-never-sees-organization-bs-data) (sections 3, 3a, 3b).
+
+```
+ request ─▶ verify JWT + session ─▶ SET app.current_user_id (transaction-local)
+         ─▶ verify ACTIVE membership in X-Organization-ID ─▶ SET app.current_organization_id
+         ─▶ permission check ─▶ query (WHERE organization_id = …)  ─▶ PostgreSQL RLS policy re-checks
+         ─▶ COMMIT/ROLLBACK: settings vanish; the pooled connection carries no tenant
+```
+
+### Sessions, devices and cleanup (Sprint 2.5)
+
+- **Devices:** each sign-in is an `auth_session`. Users can list their sessions and sign out one device or all others (`/auth/sessions`); revocation takes effect on the next request because every request checks the session row.
+- **Login throttling:** repeated failed sign-ins for one email block that email for a short window (`LoginFailureThrottle`, Redis or in-memory), in addition to per-IP/per-email attempt limits.
+- **Session cleanup:** `python -m app.modules.identity.cleanup` deletes sessions that ended (expired or revoked) more than `AUTH_CLEANUP_RETENTION_DAYS` (7) ago, their refresh tokens, and used/expired password-reset tokens. It works in **bounded batches** (`AUTH_CLEANUP_BATCH_SIZE`), each in its own short transaction with `FOR UPDATE SKIP LOCKED`, never touches an active session, never deletes the used tokens of a live session (they power reuse detection), and is safe to run repeatedly or concurrently. **Scheduling:** there is no background worker yet (Sprint 5), so run it from the OS scheduler, e.g. hourly:
+  - Windows Task Scheduler: action `C:\…\REVNEX\backend\.venv\Scripts\python.exe`, arguments `-m app.modules.identity.cleanup`, start in `C:\…\REVNEX\backend`.
+  - Linux cron: `0 * * * * cd /srv/revnex/backend && .venv/bin/python -m app.modules.identity.cleanup`
+  - Docker: `docker compose --profile app run --rm backend python -m app.modules.identity.cleanup`
+  - Kubernetes (later): a `CronJob` running the same command.
 
 ### Audit trail
 

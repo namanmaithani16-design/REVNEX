@@ -88,9 +88,15 @@ class RateLimitedError(AppError):
     status_code = status.HTTP_429_TOO_MANY_REQUESTS
     code = "rate_limited"
 
-    def __init__(self, retry_after_seconds: int) -> None:
+    def __init__(
+        self,
+        retry_after_seconds: int,
+        message: str = "Too many attempts. Please wait and try again.",
+        code: str | None = None,
+    ) -> None:
         super().__init__(
-            "Too many attempts. Please wait and try again.",
+            message,
+            code=code,
             headers={"Retry-After": str(max(1, retry_after_seconds))},
         )
 

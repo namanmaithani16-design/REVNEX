@@ -17,6 +17,9 @@ The owner is learning GTM engineering. When explaining decisions, keep it short 
 - `backend/app/api/v1/`: router aggregation (`build_api_router`), health and dev-only endpoints
 - `backend/app/modules/`: business modules (`models/schemas/service/router`): `identity` (auth), `organizations` (tenancy, RBAC in `permissions.py`, tenant context in `dependencies.py`), `companies`, `contacts`, `leads`, `audit`, `dashboard`
 - `backend/app/db/repository.py`: `OrganizationRepository`, the only way CRM code queries business tables
+- `backend/app/db/tenancy.py`: transaction-local tenant context for PostgreSQL Row-Level Security (`set_current_user`, `set_current_organization`)
+- `backend/app/db/provision.py`: `python -m app.db.provision` gives the runtime role `revnex_app` its password
+- `backend/app/modules/identity/cleanup.py`: `python -m app.modules.identity.cleanup` (expired sessions/tokens)
 - `backend/alembic/`: async migrations; the URL comes from settings, never from `alembic.ini`
 - `frontend/src/app/`: config, navigation (single source of truth for sidebar + routes), routes, providers
 - `frontend/src/services/`: the only place that calls the API (`apiClient` adds the bearer token and `X-Organization-ID`, and refreshes once on 401)
@@ -31,7 +34,8 @@ ruff check . && ruff format --check . && mypy && pytest
 alembic upgrade head
 alembic revision --autogenerate -m "message"   # then read it; `alembic check` must pass
 ```
-Integration tests need `REVNEX_TEST_DATABASE_URL` pointing at a database whose name ends in `_test` (local: `revnex_test` in Docker PostgreSQL) and `REVNEX_TEST_REDIS_URL` (`redis://127.0.0.1:6379/15`).
+Integration tests need `REVNEX_TEST_DATABASE_URL` (the owner) and `REVNEX_TEST_APP_DATABASE_URL` (role `revnex_app`), both pointing at a database whose name ends in `_test` (local: `revnex_test` in Docker PostgreSQL), and `REVNEX_TEST_REDIS_URL` (`redis://127.0.0.1:6379/15`).
+Alembic uses `MIGRATION_DATABASE_URL` (owner); the API uses `DATABASE_URL` (`revnex_app`). After migrating, run `python -m app.db.provision`.
 Frontend (in `frontend/`):
 ```
 npm run lint && npm run typecheck && npm test && npm run build
@@ -48,6 +52,8 @@ docker compose --profile app up -d --build
 - **Schema changes only via Alembic.** Never call `Base.metadata.create_all()` in app code. Register new models in `app/db/models.py`.
 - **Every business table is tenant-scoped**: inherit `OrganizationScopedMixin` (`organization_id` NOT NULL), include `organization_id` in unique constraints, and link to other business tables with **composite** foreign keys `(organization_id, x_id) → x(organization_id, id)`.
 - **Tenant context**: business endpoints take `Depends(require_permission(Permission.X))` (organization from `X-Organization-ID`); `/organizations/{id}` endpoints use `require_organization_permission`. Never trust an organization id or role from the client. Query through `OrganizationRepository`; never write unscoped queries on business tables.
+- **Database roles**: the API connects ONLY as `revnex_app` (no DDL, subject to RLS) and refuses privileged logins; never give it the owner URL, never weaken `_PRIVILEGE_CHECK`. Every migration that adds a table must `GRANT` the minimum privileges to `revnex_app`.
+- **Row-Level Security**: organization-owned tables need `ENABLE` + `FORCE ROW LEVEL SECURITY` and SELECT/INSERT/UPDATE/DELETE policies on `public.revnex_current_organization_id()` (copy migration `0003`), plus coverage in `tests/integration/test_rls.py`. Set tenant context only via `app/db/tenancy.py`, and only AFTER the application has verified access. RLS is a second layer: keep the application-level checks.
 - **RBAC**: permissions live only in `modules/organizations/permissions.py`. Do not compare role names in routes or services; use `ctx.require(...)` / `ctx.require_record_access(...)`.
 - **Audit**: sensitive actions call `record_event()` before the single `commit()`. Never put passwords, tokens or secrets in audit metadata (enforced).
 - **Auth**: access tokens are short-lived JWTs (identity only, no roles); refresh tokens are opaque, hashed, rotated, HttpOnly-cookie only. Never log or return tokens or password hashes.

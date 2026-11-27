@@ -18,6 +18,10 @@ from app.db.base import Base, UUIDPrimaryKeyMixin
 
 class AuditEvent(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "audit_events"
+    # No INSERT ... RETURNING: Row-Level Security lets the API *write* events
+    # that belong to no organization (e.g. failed logins) but never read them
+    # back, and RETURNING would count as reading.
+    __mapper_args__ = {"eager_defaults": False}  # noqa: RUF012
     __table_args__ = (
         Index(None, "organization_id", "created_at"),
         Index(None, "actor_user_id", "created_at"),

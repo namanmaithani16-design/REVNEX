@@ -53,7 +53,10 @@ Think of a theme park:
 | `GET /auth/me` | bearer | The user and **all** their memberships, with permissions | `200` |
 | `POST /auth/change-password` | bearer | Change password; signs out your *other* devices | `200` |
 | `POST /auth/forgot-password` | none | Request a reset email (same answer whether the account exists or not) | `202` |
-| `POST /auth/reset-password` | none | Set a new password with the emailed token; signs out every device | `200` |
+| `POST /auth/reset-password` | none | Set a new password with the emailed token; signs out every device; lifts the login throttle | `200` |
+| `GET /auth/sessions` | bearer | Your signed-in devices (active sessions); `current: true` marks this one. Never contains tokens | `200` |
+| `DELETE /auth/sessions/{id}` | bearer | Sign out one of **your** devices; its access and refresh tokens stop working at once. Someone else's id → `404` | `204` |
+| `POST /auth/sessions/revoke-others` | bearer | Sign out all your other devices → `{"revoked": n}` | `200` |
 | `GET /dev/outbox` | none | **Development only** (exists only when `EMAIL_BACKEND=dev_outbox`) | `200` |
 
 **Register request**
@@ -96,7 +99,10 @@ plus the header `Set-Cookie: revnex_refresh=…; HttpOnly; Path=/api/v1/auth; Sa
 
 - Emails are trimmed and lower-cased; `Ada@Example.com` and `ada@example.com` are the same account.
 - Passwords: 10–128 characters and not trivially repetitive. Stored with **Argon2id**.
-- Login failures always say `Invalid email or password.` (code `invalid_credentials`), whether the email exists or not. A disabled account gets `403 account_disabled`, but only after the correct password was given.
+- Login failures always say `Invalid email or password.` (code `invalid_credentials`), whether the email exists or not.
+- **Login throttling (Sprint 2.5):** after `LOGIN_FAILURE_LIMIT` (5) *failed* sign-ins for one email within `LOGIN_FAILURE_WINDOW_SECONDS` (900), that email is blocked, **even with the correct password**, until the window ends: `429 login_throttled` with `Retry-After`. The same happens for emails that have no account, so the response never reveals which emails are registered. A successful sign-in or a password reset clears the counter. Trade-off: someone who knows your email can keep you throttled for 15 minutes at a time; the reset flow still works.
+- **CSRF on the cookie endpoints** (`/refresh`, `/logout`): `SameSite=Strict` cookie, the `X-Requested-With: revnex-web` header, and, when the browser sends `Origin` (or `Sec-Fetch-Site: cross-site`), the origin must be in `CORS_ORIGINS` → otherwise `403 origin_not_allowed`.
+- `/refresh` without any cookie answers `401 refresh_token_missing`; with a cookie that is invalid, expired or revoked, `401 invalid_refresh_token` and the cookie is cleared. The frontend uses the difference to tell users "your session has ended". A disabled account gets `403 account_disabled`, but only after the correct password was given.
 - Password-reset tokens expire after `PASSWORD_RESET_TTL_MINUTES` (30), work once, and only the newest one works. The link puts the token in the URL **fragment** (`/reset-password#token=…`), which browsers never send to servers.
 - **Email delivery:** no email provider is connected yet. With `EMAIL_BACKEND=disabled`, `/forgot-password` answers with `"delivery": "disabled"` and a message saying no email can be sent. With `dev_outbox` (development/test only), emails are kept in memory and shown at `GET /dev/outbox`.
 
@@ -266,12 +272,12 @@ Every error uses the same envelope:
 | HTTP | Common `code`s | When |
 |---|---|---|
 | 400 | `bad_request`, `organization_required`, `csrf_check_failed`, `invalid_reset_token`, `invalid_current_password` | Request cannot be processed as sent |
-| 401 | `not_authenticated`, `invalid_token`, `token_expired`, `session_revoked`, `invalid_credentials`, `invalid_refresh_token`, `account_disabled` | Not signed in, or the token/session is no longer valid (header `WWW-Authenticate: Bearer`) |
-| 403 | `permission_denied`, `not_record_owner`, `membership_inactive`, `self_modification`, `account_disabled` | Signed in but not allowed |
+| 401 | `not_authenticated`, `invalid_token`, `token_expired`, `session_revoked`, `invalid_credentials`, `invalid_refresh_token`, `refresh_token_missing`, `account_disabled` | Not signed in, or the token/session is no longer valid (header `WWW-Authenticate: Bearer`) |
+| 403 | `permission_denied`, `not_record_owner`, `membership_inactive`, `self_modification`, `account_disabled`, `origin_not_allowed` | Signed in but not allowed, or a cross-site request to a cookie endpoint |
 | 404 | `not_found`, `user_not_registered` | Does not exist **in your organization** |
 | 409 | `email_taken`, `slug_taken`, `duplicate_company_domain`, `duplicate_contact_email`, `last_owner`, `already_member`, `invitation_pending`, `lead_already_converted`, `lead_disqualified` | Clashes with existing data or state |
 | 422 | `validation_error` (with `details` per field), `invalid_reference` | Invalid input, or a referenced record is not in this organization |
-| 429 | `rate_limited` | Too many attempts; see `Retry-After` |
+| 429 | `rate_limited`, `login_throttled` | Too many attempts, or too many failed sign-ins for this email; see `Retry-After` |
 | 500 | `internal_error` | Unexpected crash. The message is generic; the stack trace goes only to server logs |
 | 503 | `service_unavailable` | A dependency is down |
 

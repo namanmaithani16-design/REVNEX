@@ -23,7 +23,10 @@ class AuditEventType(StrEnum):
     USER_REGISTERED = "user.registered"
     LOGIN_SUCCEEDED = "auth.login_succeeded"
     LOGIN_FAILED = "auth.login_failed"
+    LOGIN_THROTTLED = "auth.login_throttled"
     LOGOUT = "auth.logout"
+    SESSION_REVOKED = "auth.session_revoked"
+    OTHER_SESSIONS_REVOKED = "auth.other_sessions_revoked"
     REFRESH_TOKEN_REUSE = "auth.refresh_token_reuse_detected"  # noqa: S105 - event name
     PASSWORD_RESET_REQUESTED = "auth.password_reset_requested"  # noqa: S105
     PASSWORD_RESET_COMPLETED = "auth.password_reset_completed"  # noqa: S105

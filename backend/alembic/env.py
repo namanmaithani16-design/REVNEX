@@ -20,11 +20,19 @@ target_metadata = metadata
 
 def _database_url() -> str:
     # Tests run migrations programmatically against a disposable database and
-    # pass its URL in config.attributes; everything else uses DATABASE_URL.
+    # pass its URL in config.attributes. Otherwise migrations run as the
+    # database OWNER (MIGRATION_DATABASE_URL); the API's DATABASE_URL role is
+    # deliberately unable to change the schema.
     override = config.attributes.get("database_url")
     if override:
         return str(override)
-    return get_settings().database_url.get_secret_value()
+    settings = get_settings()
+    if settings.migration_database_url is None:
+        raise RuntimeError(
+            "MIGRATION_DATABASE_URL is not set. Migrations run as the database owner; "
+            "DATABASE_URL is the restricted runtime role and cannot change the schema."
+        )
+    return settings.migration_database_url.get_secret_value()
 
 
 def run_migrations_offline() -> None:

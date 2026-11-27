@@ -28,8 +28,11 @@ select = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "S105", "S106"]  # asserts and dummy test secrets are fine in tests
-"alembic/**" = ["N999"]
+# asserts and dummy test secrets are fine in tests; S608: raw SQL over fixed table names
+# is how the Row-Level Security tests bypass the ORM on purpose.
+"tests/**" = ["S101", "S105", "S106", "S608"]
+# S608: migrations build DDL/policies from module constants, never from input.
+"alembic/**" = ["N999", "S608"]
 
 [tool.ruff.lint.isort]
 # The local alembic/ folder would otherwise make ruff treat the library as first-party.

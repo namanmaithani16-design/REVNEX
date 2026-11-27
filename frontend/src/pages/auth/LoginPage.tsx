@@ -18,7 +18,9 @@ export function LoginPage() {
   const [errors, setErrors] = useState<FieldErrors<'email' | 'password'>>({})
   const [formError, setFormError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
-  const notice = (location.state as { notice?: string } | null)?.notice
+  const routeState = location.state as { notice?: string; sessionEnded?: boolean } | null
+  const notice = routeState?.notice
+  const sessionEnded = routeState?.sessionEnded === true
 
   async function onSubmit(event: SyntheticEvent) {
     event.preventDefault()
@@ -55,6 +57,12 @@ export function LoginPage() {
     >
       <form onSubmit={(event) => void onSubmit(event)} noValidate className="space-y-4">
         {notice && <Alert tone="success">{notice}</Alert>}
+        {sessionEnded && !notice && (
+          <Alert tone="info">
+            Your session has ended: it expired or was signed out from another device. Please sign in
+            again.
+          </Alert>
+        )}
         {formError && <Alert tone="error">{formError}</Alert>}
         <TextField
           label="Email"

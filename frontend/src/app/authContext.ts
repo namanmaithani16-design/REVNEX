@@ -6,6 +6,12 @@ export type AuthStatus = 'loading' | 'authenticated' | 'anonymous'
 
 export interface AuthContextValue {
   status: AuthStatus
+  /**
+   * True when the user was signed out by the server (session expired or was
+   * revoked on another device), not by clicking "Sign out". The sign-in page
+   * uses it to explain why.
+   */
+  sessionEnded: boolean
   user: User | null
   /** Every membership, including pending invitations and suspended ones. */
   memberships: MembershipSummary[]

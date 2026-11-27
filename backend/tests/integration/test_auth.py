@@ -220,6 +220,8 @@ async def test_refresh_requires_csrf_header_and_cookie(
     assert no_header.json()["error"]["code"] == "csrf_check_failed"
     no_cookie = await clients().post("/api/v1/auth/refresh", headers=CSRF)
     assert no_cookie.status_code == 401
+    # "Never signed in here" is distinguishable from "your session ended".
+    assert no_cookie.json()["error"]["code"] == "refresh_token_missing"
 
 
 async def test_invalid_refresh_token_rejected(app: FastAPI) -> None:

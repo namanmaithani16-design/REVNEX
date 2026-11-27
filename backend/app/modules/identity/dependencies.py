@@ -18,6 +18,7 @@ from sqlalchemy import select
 
 from app.core.exceptions import AuthenticationError
 from app.db.session import DbSession
+from app.db.tenancy import set_current_user
 from app.modules.identity.models import AuthSession, User
 from app.modules.identity.security import PasswordService, TokenService
 
@@ -67,6 +68,9 @@ async def get_current_auth(
         raise AuthenticationError("Session is no longer valid.", code="session_revoked")
     if not user.is_active:
         raise AuthenticationError("This account is disabled.", code="account_disabled")
+    # Row-Level Security: from now on this transaction may see the user's own
+    # memberships (and nothing organization-owned until one is selected).
+    await set_current_user(session, user.id)
     return CurrentAuth(user=user, session_id=auth_session.id)
 
 

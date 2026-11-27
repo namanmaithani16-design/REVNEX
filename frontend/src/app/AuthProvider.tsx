@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 
+import { getApiError } from '../services/apiClient'
 import * as authService from '../services/authService'
 import {
   getActiveOrganizationId,
@@ -13,6 +14,7 @@ import { AuthContext, type AuthContextValue, type AuthStatus } from './authConte
 
 interface AuthState {
   status: AuthStatus
+  sessionEnded: boolean
   user: User | null
   memberships: MembershipSummary[]
   activeOrganizationId: string | null
@@ -20,6 +22,7 @@ interface AuthState {
 
 const ANONYMOUS: AuthState = {
   status: 'anonymous',
+  sessionEnded: false,
   user: null,
   memberships: [],
   activeOrganizationId: null,
@@ -37,6 +40,7 @@ function stateFromMe(me: MeResponse, preferred: string | null): AuthState {
   setActiveOrganizationId(activeOrganizationId)
   return {
     status: 'authenticated',
+    sessionEnded: false,
     user: me.user,
     memberships: me.memberships,
     activeOrganizationId,
@@ -56,9 +60,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         (me) => {
           if (!cancelled) setState(stateFromMe(me, getRememberedOrganizationId()))
         },
-        () => {
+        (error: unknown) => {
           setAccessToken(null)
-          if (!cancelled) setState(ANONYMOUS)
+          // A refresh cookie existed but was rejected (expired, revoked or
+          // signed out elsewhere): tell the user why they must sign in again.
+          const ended = getApiError(error)?.code === 'invalid_refresh_token'
+          if (!cancelled) setState({ ...ANONYMOUS, sessionEnded: ended })
         },
       )
     return () => {
@@ -70,7 +77,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(
     () =>
       onSessionEnded(() => {
-        setState(ANONYMOUS)
+        setState({ ...ANONYMOUS, sessionEnded: true })
       }),
     [],
   )
@@ -120,6 +127,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const permissions = new Set(activeOrganization?.permissions ?? [])
     return {
       status: state.status,
+      sessionEnded: state.sessionEnded,
       user: state.user,
       memberships: state.memberships,
       activeMemberships,

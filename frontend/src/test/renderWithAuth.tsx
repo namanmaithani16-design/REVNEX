@@ -48,6 +48,7 @@ export function makeAuth(overrides: Partial<AuthContextValue> = {}): AuthContext
   const permissions = new Set(activeOrganization?.permissions ?? [])
   return {
     status: 'authenticated',
+    sessionEnded: false,
     user: TEST_USER,
     memberships,
     activeMemberships,

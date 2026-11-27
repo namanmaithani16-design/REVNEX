@@ -2,7 +2,8 @@
 
 Skipped unless the URLs point at disposable instances, e.g. with Docker running:
 
-    $env:REVNEX_TEST_DATABASE_URL = "postgresql+asyncpg://revnex:<password>@127.0.0.1:5433/revnex"
+    $env:REVNEX_TEST_DATABASE_URL = "postgresql+asyncpg://revnex:<owner-password>@127.0.0.1:5433/revnex_test"
+    $env:REVNEX_TEST_APP_DATABASE_URL = "postgresql+asyncpg://revnex_app:<app-password>@127.0.0.1:5433/revnex_test"
     $env:REVNEX_TEST_REDIS_URL = "redis://127.0.0.1:6379/15"
     pytest -m integration
 """
@@ -31,6 +32,13 @@ def _required_env(name: str) -> str:
 
 @pytest.fixture
 def database_url() -> str:
+    """The API's runtime login (restricted role)."""
+    return _required_env("REVNEX_TEST_APP_DATABASE_URL")
+
+
+@pytest.fixture
+def owner_database_url() -> str:
+    """The database owner (a superuser in local Docker and CI)."""
     return _required_env("REVNEX_TEST_DATABASE_URL")
 
 
@@ -54,6 +62,23 @@ async def test_readiness_ok_against_real_postgres(
     assert response.status_code == 200
     assert response.json()["status"] == "ready"
     assert response.json()["checks"] == {"database": "ok"}
+
+
+async def test_readiness_refuses_a_privileged_database_role(
+    owner_database_url: str, client_factory: Callable[..., AsyncClient]
+) -> None:
+    """Configuring the API with the owner/superuser login must not "just work"."""
+    settings = make_settings(database_url=owner_database_url)
+    database = Database.from_settings(settings)
+    app = create_app(settings=settings, database=database)
+    try:
+        async with client_factory(app) as client:
+            response = await client.get("/api/v1/health/ready")
+    finally:
+        await database.dispose()
+
+    assert response.status_code == 503
+    assert response.json()["checks"]["database"] == "unavailable"
 
 
 async def test_application_can_read_and_write_real_redis(redis_url: str) -> None:

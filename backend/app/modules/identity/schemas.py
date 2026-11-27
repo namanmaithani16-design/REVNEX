@@ -137,3 +137,18 @@ class MembershipSummary(BaseModel):
 class MeResponse(BaseModel):
     user: UserRead
     memberships: list[MembershipSummary]
+
+
+class SessionRead(BaseModel):
+    """One signed-in device. Never includes tokens."""
+
+    id: uuid.UUID
+    created_at: datetime
+    last_used_at: datetime | None
+    expires_at: datetime
+    user_agent: str | None
+    current: bool = Field(description="True for the session making this request")
+
+
+class RevokeSessionsResponse(BaseModel):
+    revoked: int

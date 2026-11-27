@@ -1,0 +1,287 @@
+"""PostgreSQL Row-Level Security: the DATABASE blocks cross-tenant access.
+
+The API-level isolation tests (test_tenant_isolation.py) prove that the
+application never *asks* for another tenant's rows. These tests prove the
+second layer: even a query that forgets ``WHERE organization_id = ...``, or
+deliberately targets another tenant, gets nothing, when run with the
+runtime credentials the API uses (``revnex_app``).
+
+Raw SQL is used on purpose: it bypasses every application-level filter.
+"""
+
+import uuid
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
+import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError, ProgrammingError
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from app.db.session import Database
+from app.db.tenancy import set_current_organization, set_current_user
+from app.modules.companies.models import Company
+from tests.conftest import make_settings
+from tests.integration.test_tenant_isolation import Tenant, _tenant
+
+TENANT_TABLES = ("companies", "contacts", "leads")
+ALL_RLS_TABLES = (*TENANT_TABLES, "organizations", "organization_memberships", "audit_events")
+
+
+@pytest.fixture
+async def tenants(register: Callable[..., Any]) -> tuple[Tenant, Tenant]:
+    return await _tenant(register, "alpha"), await _tenant(register, "beta")
+
+
+async def _as_tenant(
+    connection: AsyncConnection, organization_id: str | None, user_id: str | None = None
+) -> None:
+    """Set the transaction-local tenant context exactly like the API does."""
+    await connection.execute(
+        text(
+            "SELECT set_config('app.current_organization_id', :org, true), "
+            "set_config('app.current_user_id', :user, true)"
+        ),
+        {"org": organization_id or "", "user": user_id or ""},
+    )
+
+
+async def _count(
+    connection: AsyncConnection, table: str, where: str = "true", **params: Any
+) -> int:
+    value = await connection.scalar(text(f"SELECT count(*) FROM {table} WHERE {where}"), params)
+    return int(value or 0)
+
+
+@pytest.fixture
+async def runtime(app_database: Database) -> AsyncIterator[AsyncConnection]:
+    async with app_database.engine.connect() as connection:
+        yield connection
+
+
+# --- The runtime role cannot bypass RLS ------------------------------------------
+
+
+async def test_runtime_role_is_restricted(runtime: AsyncConnection) -> None:
+    row = (
+        await runtime.execute(
+            text(
+                "SELECT current_user, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, "
+                "rolreplication FROM pg_roles WHERE rolname = current_user"
+            )
+        )
+    ).one()
+    assert row[0] == "revnex_app"
+    assert row[1:] == (False, False, False, False, False)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "ALTER TABLE companies DISABLE ROW LEVEL SECURITY",  # only the owner may
+        "ALTER TABLE companies NO FORCE ROW LEVEL SECURITY",
+        "DROP POLICY companies_tenant_select ON companies",
+        "SET ROLE revnex",  # cannot become the owner
+        "CREATE TABLE sneaky (id int)",  # no DDL
+        "TRUNCATE companies",  # TRUNCATE ignores RLS, so it is not granted
+        "UPDATE audit_events SET event_type = 'tampered'",  # audit log is append-only
+        "DELETE FROM audit_events",
+        "DELETE FROM organizations",
+        "ALTER ROLE revnex_app BYPASSRLS",
+    ],
+)
+async def test_runtime_role_cannot_bypass_or_disable_rls(
+    app_database: Database, statement: str
+) -> None:
+    async with app_database.engine.connect() as connection:
+        with pytest.raises(DBAPIError) as caught:
+            await connection.execute(text(statement))
+    assert "permission denied" in str(caught.value) or "must be" in str(caught.value)
+
+
+async def test_turning_row_security_off_is_refused(
+    runtime: AsyncConnection, tenants: tuple[Tenant, Tenant]
+) -> None:
+    await runtime.execute(text("SET row_security = off"))
+    # PostgreSQL raises instead of silently returning unfiltered rows.
+    with pytest.raises(ProgrammingError, match="row-level security"):
+        await _count(runtime, "companies")
+
+
+async def test_api_refuses_privileged_credentials(migrated_database: str) -> None:
+    """The owner login is a superuser: the API's connection guard rejects it."""
+    database = Database.from_settings(make_settings(database_url=migrated_database))
+    try:
+        with pytest.raises(Exception, match="superuser"):
+            await database.ping()
+    finally:
+        await database.dispose()
+
+
+# --- Missing or invalid tenant context exposes nothing ----------------------------
+
+
+async def test_missing_tenant_context_returns_no_rows(
+    runtime: AsyncConnection, database: Database, tenants: tuple[Tenant, Tenant]
+) -> None:
+    async with database.engine.connect() as owner:
+        for table in ALL_RLS_TABLES:
+            assert await _count(owner, table) > 0, f"test data missing in {table}"
+    for table in ALL_RLS_TABLES:
+        assert await _count(runtime, table) == 0, table
+
+
+async def test_invalid_tenant_context_fails_closed(
+    app_database: Database, tenants: tuple[Tenant, Tenant]
+) -> None:
+    async with app_database.engine.connect() as connection:
+        await _as_tenant(connection, "not-a-uuid")
+        with pytest.raises(DBAPIError, match="uuid"):
+            await _count(connection, "companies")
+    async with app_database.engine.connect() as connection:
+        await _as_tenant(connection, str(uuid.uuid4()))  # an organization that does not exist
+        for table in ALL_RLS_TABLES:
+            assert await _count(connection, table) == 0, table
+
+
+# --- Cross-tenant reads and writes are blocked by the database --------------------
+
+
+async def test_rls_hides_other_tenants_rows_even_without_a_where_clause(
+    runtime: AsyncConnection, tenants: tuple[Tenant, Tenant]
+) -> None:
+    a, b = tenants
+    await _as_tenant(runtime, a.org)
+    for table in TENANT_TABLES:
+        assert await _count(runtime, table) == 1, table  # only A's row
+        assert await _count(runtime, table, "organization_id = :b", b=b.org) == 0, table
+    assert await _count(runtime, "organizations") == 1
+    assert await _count(runtime, "organization_memberships", "organization_id = :b", b=b.org) == 0
+    assert await _count(runtime, "audit_events", "organization_id = :b", b=b.org) == 0
+
+
+async def test_rls_blocks_cross_tenant_updates_and_deletes(
+    app_database: Database, database: Database, tenants: tuple[Tenant, Tenant]
+) -> None:
+    a, b = tenants
+    targets = {"companies": b.company["id"], "contacts": b.contact["id"], "leads": b.lead["id"]}
+    async with app_database.engine.begin() as connection:
+        await _as_tenant(connection, a.org)
+        for table, record_id in targets.items():
+            updated = await connection.execute(
+                text(f"UPDATE {table} SET updated_at = now() WHERE id = :id"), {"id": record_id}
+            )
+            assert updated.rowcount == 0, table
+            deleted = await connection.execute(
+                text(f"DELETE FROM {table} WHERE organization_id = :b"), {"b": b.org}
+            )
+            assert deleted.rowcount == 0, table
+        renamed = await connection.execute(
+            text("UPDATE organizations SET name = 'hijacked' WHERE id = :b"), {"b": b.org}
+        )
+        assert renamed.rowcount == 0
+        removed = await connection.execute(
+            text("DELETE FROM organization_memberships WHERE organization_id = :b"), {"b": b.org}
+        )
+        assert removed.rowcount == 0
+
+    # B's data is untouched (checked as the owner, who sees everything).
+    async with database.engine.connect() as owner:
+        for table, record_id in targets.items():
+            assert await _count(owner, table, "id = :id", id=record_id) == 1, table
+        assert await _count(owner, "organizations", "id = :b AND name = 'Org BETA'", b=b.org) == 1
+        assert await _count(owner, "organization_memberships", "organization_id = :b", b=b.org) == 1
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO companies (id, organization_id, name) VALUES (gen_random_uuid(), :b, 'x')",
+        "INSERT INTO leads (id, organization_id, first_name, last_name, email, status, source) "
+        "VALUES (gen_random_uuid(), :b, 'x', 'y', 'x@y.com', 'new', 'website')",
+        "INSERT INTO organization_memberships (id, organization_id, user_id, role, status) "
+        "VALUES (gen_random_uuid(), :b, :user, 'owner', 'active')",
+        "INSERT INTO audit_events (id, organization_id, event_type) "
+        "VALUES (gen_random_uuid(), :b, 'forged')",
+        # Moving one of A's rows into B is an UPDATE that fails WITH CHECK.
+        "UPDATE companies SET organization_id = :b",
+    ],
+)
+async def test_rls_rejects_writing_rows_into_another_tenant(
+    app_database: Database, tenants: tuple[Tenant, Tenant], statement: str
+) -> None:
+    a, b = tenants
+    async with app_database.engine.connect() as connection:
+        await _as_tenant(connection, a.org, a.owner.user_id)
+        with pytest.raises(DBAPIError, match="row-level security"):
+            await connection.execute(text(statement), {"b": b.org, "user": a.owner.user_id})
+
+
+async def test_user_context_only_reveals_the_users_own_memberships(
+    runtime: AsyncConnection, tenants: tuple[Tenant, Tenant]
+) -> None:
+    a, _b = tenants
+    await _as_tenant(runtime, None, a.owner.user_id)  # signed in, no organization selected
+    assert await _count(runtime, "organization_memberships") == 1
+    assert await _count(runtime, "organizations") == 1
+    for table in (*TENANT_TABLES, "audit_events"):
+        assert await _count(runtime, table) == 0, table
+
+
+# --- The application's sessions: unscoped ORM queries and connection pooling ------
+
+
+async def test_unscoped_orm_query_in_an_api_session_only_sees_the_current_tenant(
+    app_database: Database, tenants: tuple[Tenant, Tenant]
+) -> None:
+    """Simulates a developer forgetting the organization filter."""
+    a, b = tenants
+    async with app_database.session_factory() as session:
+        await set_current_user(session, uuid.UUID(a.owner.user_id))
+        await set_current_organization(session, uuid.UUID(a.org))
+        names = set(await session.scalars(select(Company.name)))  # no WHERE at all
+        assert names == {a.company["name"]}
+        await session.commit()
+        # A NEW transaction in the same request: the context is re-applied.
+        names = set(await session.scalars(select(Company.name)))
+        assert names == {a.company["name"]}
+        assert b.company["name"] not in names
+
+
+async def test_pooled_connections_never_leak_tenant_context(
+    test_app_database_url: str, tenants: tuple[Tenant, Tenant]
+) -> None:
+    a, _b = tenants
+    # One physical connection, so every session below reuses it.
+    database = Database.from_settings(
+        make_settings(
+            database_url=test_app_database_url, database_pool_size=1, database_max_overflow=0
+        )
+    )
+    company_count = select(func.count()).select_from(Company)
+    setting = text("SELECT current_setting('app.current_organization_id', true)")
+    backend_pid = text("SELECT pg_backend_pid()")
+    try:
+        async with database.session_factory() as session:
+            await set_current_organization(session, uuid.UUID(a.org))
+            first_pid = await session.scalar(backend_pid)
+            assert await session.scalar(company_count) == 1
+            await session.commit()
+
+        async with database.session_factory() as session:  # next "request"
+            assert await session.scalar(backend_pid) == first_pid  # same connection
+            assert await session.scalar(setting) in (None, "")
+            assert await session.scalar(company_count) == 0
+
+        # A request that fails half-way (exception -> rollback) leaks nothing either.
+        with pytest.raises(RuntimeError):
+            async with database.session_factory() as session:
+                await set_current_organization(session, uuid.UUID(a.org))
+                assert await session.scalar(company_count) == 1
+                raise RuntimeError("request crashed")
+
+        async with database.session_factory() as session:
+            assert await session.scalar(backend_pid) == first_pid
+            assert await session.scalar(company_count) == 0
+    finally:
+        await database.dispose()

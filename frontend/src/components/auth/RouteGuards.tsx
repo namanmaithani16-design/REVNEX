@@ -10,12 +10,12 @@ import { LoadingBlock } from '../ui/Spinner'
  */
 
 export function RequireAuth() {
-  const { status } = useAuth()
+  const { status, sessionEnded } = useAuth()
   const location = useLocation()
   if (status === 'loading') return <FullPageLoading />
   if (status === 'anonymous') {
     const from = `${location.pathname}${location.search}`
-    return <Navigate to="/login" replace state={{ from }} />
+    return <Navigate to="/login" replace state={{ from, sessionEnded }} />
   }
   return <Outlet />
 }

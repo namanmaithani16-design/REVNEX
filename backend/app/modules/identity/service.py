@@ -16,13 +16,19 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.email import EmailMessage, EmailSender
-from app.core.exceptions import AppError, AuthenticationError, ConflictError, PermissionDeniedError
+from app.core.exceptions import (
+    AppError,
+    AuthenticationError,
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+)
 from app.modules.audit.service import AuditEventType, record_event
 from app.modules.identity.models import AuthSession, PasswordResetToken, RefreshToken, User
 from app.modules.identity.schemas import (
@@ -32,6 +38,7 @@ from app.modules.identity.schemas import (
     MeResponse,
     RegisterRequest,
     ResetPasswordRequest,
+    SessionRead,
     UserRead,
 )
 from app.modules.identity.security import (
@@ -112,7 +119,7 @@ class AuthService:
 
     async def _revoke_sessions(
         self, user_id: uuid.UUID, reason: str, *, except_session: uuid.UUID | None = None
-    ) -> None:
+    ) -> int:
         query = (
             update(AuthSession)
             .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
@@ -120,7 +127,8 @@ class AuthService:
         )
         if except_session is not None:
             query = query.where(AuthSession.id != except_session)
-        await self.session.execute(query)
+        result = await self.session.execute(query)
+        return int(getattr(result, "rowcount", 0) or 0)
 
     # --- register / login --------------------------------------------------
 
@@ -188,6 +196,12 @@ class AuthService:
         )
         await self.session.commit()
         return issued
+
+    async def record_login_throttled(self) -> None:
+        # No user id: the throttle is keyed by email and must not reveal
+        # whether that email has an account.
+        record_event(self.session, AuditEventType.LOGIN_THROTTLED, actor_user_id=None)
+        await self.session.commit()
 
     async def _record_failed_login(self, user_id: uuid.UUID | None, reason: str) -> None:
         record_event(
@@ -347,7 +361,8 @@ class AuthService:
             )
         )
 
-    async def reset_password(self, data: ResetPasswordRequest) -> None:
+    async def reset_password(self, data: ResetPasswordRequest) -> str:
+        """Set the new password; returns the account's email (to clear its login throttle)."""
         row = (
             await self.session.execute(
                 select(PasswordResetToken, User)
@@ -380,6 +395,7 @@ class AuthService:
             resource_id=user.id,
         )
         await self.session.commit()
+        return user.email
 
     async def change_password(
         self, user: User, current_session_id: uuid.UUID, data: ChangePasswordRequest
@@ -403,6 +419,71 @@ class AuthService:
             resource_id=user.id,
         )
         await self.session.commit()
+
+    # --- signed-in devices (sessions) -------------------------------------
+
+    async def list_sessions(self, user: User, current_session_id: uuid.UUID) -> list[SessionRead]:
+        """The user's sessions that can still be used (not revoked, not expired)."""
+        rows = await self.session.scalars(
+            select(AuthSession)
+            .where(
+                AuthSession.user_id == user.id,
+                AuthSession.revoked_at.is_(None),
+                AuthSession.expires_at > func.now(),
+            )
+            .order_by(AuthSession.last_used_at.desc().nulls_last(), AuthSession.id)
+        )
+        return [
+            SessionRead(
+                id=row.id,
+                created_at=row.created_at,
+                last_used_at=row.last_used_at,
+                expires_at=row.expires_at,
+                user_agent=row.user_agent,
+                current=row.id == current_session_id,
+            )
+            for row in rows
+        ]
+
+    async def revoke_session(self, user: User, session_id: uuid.UUID) -> None:
+        """Sign out one of the user's devices (its tokens stop working immediately)."""
+        auth_session = await self.session.scalar(
+            select(AuthSession)
+            .where(
+                AuthSession.id == session_id,
+                # Only your own sessions: someone else's id is simply "not found".
+                AuthSession.user_id == user.id,
+                AuthSession.revoked_at.is_(None),
+            )
+            .with_for_update()
+        )
+        if auth_session is None:
+            raise NotFoundError("Session not found.")
+        auth_session.revoked_at = self._now()
+        auth_session.revoked_reason = "revoked_by_user"
+        record_event(
+            self.session,
+            AuditEventType.SESSION_REVOKED,
+            actor_user_id=user.id,
+            resource_type="auth_session",
+            resource_id=auth_session.id,
+        )
+        await self.session.commit()
+
+    async def revoke_other_sessions(self, user: User, current_session_id: uuid.UUID) -> int:
+        revoked = await self._revoke_sessions(
+            user.id, "revoked_by_user", except_session=current_session_id
+        )
+        record_event(
+            self.session,
+            AuditEventType.OTHER_SESSIONS_REVOKED,
+            actor_user_id=user.id,
+            resource_type="user",
+            resource_id=user.id,
+            metadata={"revoked": revoked},
+        )
+        await self.session.commit()
+        return revoked
 
     # --- current user ------------------------------------------------------
 

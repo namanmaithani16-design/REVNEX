@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
@@ -25,6 +26,8 @@ from app.core.exceptions import (
     NotFoundError,
     PermissionDeniedError,
 )
+from app.db.repository import violated_constraint
+from app.db.tenancy import set_current_organization, set_current_user
 from app.modules.audit.service import AuditEventType, record_event
 from app.modules.contacts.models import Contact
 from app.modules.identity.dependencies import CurrentAuth
@@ -89,19 +92,38 @@ def slugify(name: str) -> str:
     return slug or "org"
 
 
-async def _unique_slug(session: AsyncSession, requested: str | None, name: str) -> str:
-    if requested is not None:
-        taken = await session.scalar(select(Organization.id).where(Organization.slug == requested))
-        if taken is not None:
-            raise ConflictError("This organization URL slug is already taken.", code="slug_taken")
-        return requested
-    base = slugify(name)
-    candidate = base
+_SLUG_CONSTRAINT = "uq_organizations_slug"
+
+
+async def _insert_with_unique_slug(
+    session: AsyncSession, organization_id: uuid.UUID, data: OrganizationCreate
+) -> Organization:
+    """Insert the organization, retrying generated slugs that are taken.
+
+    Slugs are unique across ALL organizations, but Row-Level Security hides
+    other organizations, so "is it taken?" cannot be answered with a SELECT.
+    The unique constraint answers it instead: each attempt runs in a
+    SAVEPOINT, so a collision only undoes that attempt.
+    """
+    values = data.model_dump(exclude={"slug"})
+    base = slugify(data.name)
+    candidate = data.slug or base
     for _ in range(10):
-        taken = await session.scalar(select(Organization.id).where(Organization.slug == candidate))
-        if taken is None:
-            return candidate
-        candidate = f"{base}-{secrets.token_hex(3)}"
+        organization = Organization(id=organization_id, slug=candidate, **values)
+        try:
+            async with session.begin_nested():
+                session.add(organization)
+                await session.flush()
+        except IntegrityError as exc:
+            if violated_constraint(exc) != _SLUG_CONSTRAINT:
+                raise
+            if data.slug is not None:
+                raise ConflictError(
+                    "This organization URL slug is already taken.", code="slug_taken"
+                ) from None
+            candidate = f"{base}-{secrets.token_hex(3)}"
+            continue
+        return organization
     raise ConflictError("Could not generate a unique slug; please choose one.", code="slug_taken")
 
 
@@ -109,10 +131,13 @@ async def create_organization(
     session: AsyncSession, creator: User, data: OrganizationCreate
 ) -> tuple[Organization, OrganizationMembership]:
     """Create an organization with ``creator`` as its first Owner (not committed)."""
-    values = data.model_dump(exclude={"slug"})
-    organization = Organization(**values, slug=await _unique_slug(session, data.slug, data.name))
-    session.add(organization)
-    await session.flush()
+    # The creator becomes its owner in this transaction, so the new
+    # organization is the tenant context for the rest of it (Row-Level
+    # Security only accepts rows of the current organization).
+    organization_id = uuid.uuid4()
+    await set_current_user(session, creator.id)
+    await set_current_organization(session, organization_id)
+    organization = await _insert_with_unique_slug(session, organization_id, data)
     membership = OrganizationMembership(
         organization_id=organization.id,
         user_id=creator.id,
@@ -297,19 +322,23 @@ async def invite_member(
 async def accept_invitation(
     session: AsyncSession, auth: CurrentAuth, organization_id: uuid.UUID
 ) -> OrganizationMembershipView:
-    row = (
-        await session.execute(
-            select(Organization, OrganizationMembership)
-            .join(OrganizationMembership, OrganizationMembership.organization_id == Organization.id)
-            .where(
-                Organization.id == organization_id,
-                Organization.is_active.is_(True),
-                OrganizationMembership.user_id == auth.user.id,
-                OrganizationMembership.status == MembershipStatus.INVITED.value,
-            )
-            .with_for_update(of=OrganizationMembership)
+    query = (
+        select(Organization, OrganizationMembership)
+        .join(OrganizationMembership, OrganizationMembership.organization_id == Organization.id)
+        .where(
+            Organization.id == organization_id,
+            Organization.is_active.is_(True),
+            OrganizationMembership.user_id == auth.user.id,
+            OrganizationMembership.status == MembershipStatus.INVITED.value,
         )
-    ).first()
+    )
+    # Row-Level Security lets the user see their own invitation without an
+    # organization context. Only once it is confirmed to exist does the
+    # organization become this transaction's tenant (needed to update it).
+    if (await session.execute(query)).first() is None:
+        raise NotFoundError("Invitation not found.")
+    await set_current_organization(session, organization_id)
+    row = (await session.execute(query.with_for_update(of=OrganizationMembership))).first()
     if row is None:
         raise NotFoundError("Invitation not found.")
     organization, membership = row

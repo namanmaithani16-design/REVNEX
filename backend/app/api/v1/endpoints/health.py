@@ -18,16 +18,22 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.cache.redis import RedisClient, get_redis
 from app.core.config import Settings, get_settings
-from app.db.session import Database, get_database
+from app.db.session import Database, UnsafeDatabaseRoleError, get_database
 from app.schemas.system import CheckStatus, HealthResponse, ReadinessResponse
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/health", tags=["health"])
 
-# Failures we expect from an unreachable dependency. Anything else is a bug
-# and is left to the central error handler.
-_DEPENDENCY_ERRORS = (SQLAlchemyError, RedisError, OSError, TimeoutError)
+# Failures we expect from an unreachable (or unsafely configured) dependency.
+# Anything else is a bug and is left to the central error handler.
+_DEPENDENCY_ERRORS = (
+    SQLAlchemyError,
+    RedisError,
+    OSError,
+    TimeoutError,
+    UnsafeDatabaseRoleError,  # DATABASE_URL uses a role that could bypass RLS
+)
 
 
 @router.get("", response_model=HealthResponse, summary="Liveness probe")

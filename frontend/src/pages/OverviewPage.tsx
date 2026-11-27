@@ -13,7 +13,7 @@ import { StatCard } from '../components/ui/StatCard'
 import { useApiQuery } from '../hooks/useApiQuery'
 import { useAuth } from '../hooks/useAuth'
 import { useBackendHealth } from '../hooks/useBackendHealth'
-import { formatDateTime, LEAD_STATUSES } from '../lib/labels'
+import { formatDateTime, LEAD_STATUSES, plural } from '../lib/labels'
 import { getDashboardSummary } from '../services/crmService'
 import { listAuditEvents } from '../services/organizationService'
 
@@ -75,14 +75,14 @@ export function OverviewPage() {
           label="Companies"
           value={data?.companies_total ?? 0}
           icon={Building2}
-          hint={data ? `${data.companies_by_stage.customer ?? 0} customers` : 'Loading…'}
+          hint={data ? plural(data.companies_by_stage.customer ?? 0, 'customer') : 'Loading…'}
         />
         <StatCard label="Contacts" value={data?.contacts_total ?? 0} icon={UserRound} hint="People in your CRM" />
         <StatCard
           label="Open leads"
           value={data?.leads_open ?? 0}
           icon={Target}
-          hint={data ? `${data.leads_total} leads in total` : 'Loading…'}
+          hint={data ? `${plural(data.leads_total, 'lead')} in total` : 'Loading…'}
         />
         <StatCard label="Active members" value={data?.active_members ?? 0} icon={Users} hint="People in this organization" />
       </section>

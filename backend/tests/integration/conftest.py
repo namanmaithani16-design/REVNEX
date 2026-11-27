@@ -1,13 +1,23 @@
 """Fixtures for API tests against a REAL PostgreSQL database.
 
 Every test here is marked ``integration`` automatically and is skipped unless
-REVNEX_TEST_DATABASE_URL is set. Safety rules:
+REVNEX_TEST_DATABASE_URL is set. Two logins are used, exactly as in production:
+
+* REVNEX_TEST_DATABASE_URL     - the database OWNER: runs migrations, empties
+                                 tables, and lets tests inspect every tenant.
+* REVNEX_TEST_APP_DATABASE_URL - the restricted runtime role ``revnex_app``:
+                                 the API under test uses ONLY this, so every
+                                 test also runs under Row-Level Security.
+
+Safety rules:
 
 * The database name MUST end in ``_test``; otherwise the run is aborted, so
   a typo can never wipe a development or production database.
 * Migrations are applied once per run with Alembic (the same migrations as
   production; never ``create_all``).
 * Each test starts from empty tables (TRUNCATE).
+* The runtime role's password is provisioned beforehand
+  (``python -m app.db.provision``); tests never change roles or passwords.
 """
 
 import os
@@ -30,6 +40,9 @@ from app.db.session import Database
 from app.main import create_app
 from tests.conftest import make_settings
 
+# Real servers on a developer laptop can take more than the unit tests' 1 s to
+# accept a first connection; this is a timeout, not an assertion.
+CONNECT_TIMEOUT = {"database_connect_timeout_seconds": 10.0}
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CSRF = {"X-Requested-With": "revnex-web"}
 DEFAULT_PASSWORD = "correct horse battery staple"
@@ -46,13 +59,33 @@ def test_database_url() -> str:
     url = os.environ.get("REVNEX_TEST_DATABASE_URL")
     if not url:
         pytest.skip("REVNEX_TEST_DATABASE_URL is not set")
+    _require_test_database(url, "REVNEX_TEST_DATABASE_URL")
+    return url
+
+
+def _require_test_database(url: str, variable: str) -> None:
     name = urlsplit(url).path.lstrip("/")
     if not name.endswith("_test"):
         pytest.exit(
-            f"Refusing to run: test database name {name!r} must end with '_test' "
+            f"Refusing to run: {variable} database name {name!r} must end with '_test' "
             "because the tests delete all rows.",
             returncode=2,
         )
+
+
+@pytest.fixture(scope="session")
+def test_app_database_url(test_database_url: str) -> str:
+    url = os.environ.get("REVNEX_TEST_APP_DATABASE_URL")
+    if not url:
+        # Not a skip: running the API as the owner would silently bypass RLS.
+        pytest.exit(
+            "REVNEX_TEST_APP_DATABASE_URL is not set. Point it at the same test database "
+            "as the restricted role revnex_app (see docs/development-guide.md).",
+            returncode=2,
+        )
+    _require_test_database(url, "REVNEX_TEST_APP_DATABASE_URL")
+    if urlsplit(url).path != urlsplit(test_database_url).path:
+        pytest.exit("Both test database URLs must name the same database.", returncode=2)
     return url
 
 
@@ -68,10 +101,25 @@ def migrated_database(test_database_url: str) -> str:
 
 @pytest.fixture
 async def database(migrated_database: str) -> AsyncIterator[Database]:
-    db = Database.from_settings(make_settings(database_url=migrated_database))
+    """OWNER connection: empties the tables, and lets tests inspect all tenants."""
+    db = Database.from_settings(
+        make_settings(database_url=migrated_database, **CONNECT_TIMEOUT), allow_privileged_role=True
+    )
     tables = ", ".join(table.name for table in metadata.sorted_tables)
     async with db.engine.begin() as connection:
         await connection.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+    try:
+        yield db
+    finally:
+        await db.dispose()
+
+
+@pytest.fixture
+async def app_database(database: Database, test_app_database_url: str) -> AsyncIterator[Database]:
+    """RUNTIME connection (revnex_app): what the API under test uses."""
+    db = Database.from_settings(
+        make_settings(database_url=test_app_database_url, **CONNECT_TIMEOUT)
+    )
     try:
         yield db
     finally:
@@ -85,13 +133,13 @@ def outbox() -> DevOutboxEmailSender:
 
 @pytest.fixture
 def make_app(
-    database: Database, outbox: DevOutboxEmailSender, migrated_database: str
+    app_database: Database, outbox: DevOutboxEmailSender, test_app_database_url: str
 ) -> Callable[..., FastAPI]:
     def factory(email_sender: EmailSender | None = None, **settings_overrides: Any) -> FastAPI:
-        settings = make_settings(database_url=migrated_database, **settings_overrides)
+        settings = make_settings(database_url=test_app_database_url, **settings_overrides)
         return create_app(
             settings=settings,
-            database=database,
+            database=app_database,
             rate_limiter=InMemoryRateLimiter(),
             email_sender=email_sender or outbox,
         )

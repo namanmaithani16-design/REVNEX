@@ -61,7 +61,7 @@
 
 ## 3. Tenant isolation (how organization A never sees organization B's data)
 
-REVNEX uses a **shared database with a shared schema**: every business row carries `organization_id`. There are three layers of protection:
+REVNEX uses a **shared database with a shared schema**: every business row carries `organization_id`. There are four layers of protection; any one of them alone would stop a cross-tenant read:
 
 1. **Request layer:** the tenant-context dependency verifies the user's *active membership* in the organization named by the request, and the permission the endpoint needs (see [api-documentation.md](api-documentation.md#2-organization-context-multi-tenancy)).
 2. **Query layer:** all CRM queries go through `OrganizationRepository` (`app/db/repository.py`). It is constructed with one organization id and adds `WHERE organization_id = :org` to every query. It has no "fetch by id from any organization" method, so another tenant's id simply returns nothing (→ 404).
@@ -75,15 +75,56 @@ REVNEX uses a **shared database with a shared schema**: every business row carri
    | `contacts/leads (organization_id, owner_user_id) → organization_memberships (organization_id, user_id)` | A record's owner must be a member of that organization |
 
    The integration test `test_database_rejects_cross_tenant_links_even_without_the_api` inserts such rows directly and proves PostgreSQL rejects them.
+4. **Database layer: Row-Level Security (Sprint 2.5).** PostgreSQL itself only shows the API the rows of the organization named in the current transaction. A query that *forgets* `WHERE organization_id = …` still sees one tenant only. See section 3b.
 
-### Why not PostgreSQL Row-Level Security (RLS) yet?
+## 3a. Database roles (least privilege, Sprint 2.5)
 
-RLS ("each row has a lock; the database only shows rows whose `organization_id` matches the current session setting") was considered and **deliberately not enabled in Sprint 2**:
+Two logins, two jobs:
 
-- The app currently connects as the database **owner/superuser** created by the Docker image, and **superusers always bypass RLS**. Policies would look like protection while protecting nothing.
-- Doing it properly needs a separate, non-owner application role (`revnex_app`) for the API, a migration role for Alembic, `FORCE ROW LEVEL SECURITY`, and a per-transaction `SET LOCAL app.organization_id` that works correctly with SQLAlchemy's connection pool, plus tests for all of it.
+| | Owner (`revnex`, from `POSTGRES_USER`) | Runtime role (`revnex_app`) |
+|---|---|---|
+| Used by | Alembic migrations, `python -m app.db.provision`, the Docker `migrate` job | The API (`DATABASE_URL`) and the cleanup command |
+| Configured in | `MIGRATION_DATABASE_URL` (never given to the API container) | `DATABASE_URL` |
+| Superuser / CREATEDB / CREATEROLE / REPLICATION / BYPASSRLS | yes (Docker image default) | **no** (re-asserted by every `alembic upgrade`) |
+| Owns tables, can run DDL (`CREATE`, `ALTER`, `DROP`) | yes | **no** |
+| `TRUNCATE` | yes | **no** (TRUNCATE ignores RLS, so it is not granted) |
+| Table privileges | all | only what the API needs: `users`/`organizations` SELECT, INSERT, UPDATE (no DELETE); `audit_events` SELECT, INSERT only (append-only); CRM tables, memberships, sessions and tokens SELECT, INSERT, UPDATE, DELETE; `alembic_version` SELECT |
+| Row-Level Security | bypassed (superuser) | **always applies** |
 
-This is recorded as planned hardening (see [roadmap.md](roadmap.md)). The three layers above are in place and tested today.
+* The role is created by migration `0003` **without a password**. `python -m app.db.provision` (run by the `migrate` job) gives it LOGIN and the password from `DATABASE_URL`. The password is hashed to a SCRAM-SHA-256 verifier in Python first, so the plain password never reaches PostgreSQL or its logs.
+* **The API refuses privileged logins.** Every new pooled connection runs a check (`app/db/session.py`); if the role is (or can become) a superuser, can bypass RLS, create roles/databases, or owns application tables, the connection is refused and readiness reports the database as unavailable. You cannot "accidentally" run the API as the owner.
+* Roles are cluster-wide: `revnex` and `revnex_test` share `revnex_app` (and its password); grants are per database.
+* In a managed cloud database the owner would itself be a non-superuser; with `FORCE ROW LEVEL SECURITY` it then also sees no rows unless it sets a tenant, which data migrations must do explicitly.
+
+## 3b. Row-Level Security design
+
+**Tables with RLS (ENABLE + FORCE):** `companies`, `contacts`, `leads`, `organizations`, `organization_memberships`, `audit_events`.
+
+**Tenant context** lives in two *transaction-local* settings, set by the API (`app/db/tenancy.py`) with `set_config(name, value, is_local => true)`:
+
+| Setting | Set when | Read by |
+|---|---|---|
+| `app.current_user_id` | the access token and session are verified (`get_current_auth`) | `revnex_current_user_id()` |
+| `app.current_organization_id` | the user's **active membership** in the requested organization is verified (`load_organization_context`), or a new organization is being created by its owner, or an invitation was confirmed to exist | `revnex_current_organization_id()` |
+
+The helper functions turn "not set" and `''` into `NULL`, and anything that is not a UUID into an error, so a missing context matches **no rows** and a malformed one **fails the query** (fail closed).
+
+**Policies** (all `TO revnex_app`; other roles get no policy, i.e. no rows):
+
+| Table | SELECT | INSERT (WITH CHECK) | UPDATE (USING + WITH CHECK) | DELETE |
+|---|---|---|---|---|
+| companies, contacts, leads | `organization_id = current org` | same | same (a row cannot be moved to another tenant) | same |
+| organizations | `id = current org` **or** the current user has a membership in it | `id = current org` | `id = current org` | no policy, no privilege |
+| organization_memberships | `organization_id = current org` **or** `user_id = current user` (your own organization list and invitations) | `organization_id = current org` | `organization_id = current org` | `organization_id = current org` |
+| audit_events | `organization_id = current org` | `organization_id IS NULL` (e.g. failed logins) **or** current org | no policy, no privilege (append-only) | no policy, no privilege |
+
+**Connection pooling cannot leak a tenant.** The settings are transaction-local: COMMIT or ROLLBACK erases them, and SQLAlchemy rolls back every connection when it returns to the pool. The ids are also remembered on the request's `Session` (`session.info`) and re-applied by an `after_begin` hook at the start of every new transaction *of that request only*, so a service that commits and keeps working stays in the right tenant. Proven by `test_pooled_connections_never_leak_tenant_context` (one physical connection, reused across "requests", including one that crashed).
+
+**Not covered by RLS (by design):** `users`, `auth_sessions`, `refresh_tokens`, `password_reset_tokens` are *global identity* tables: sign-in must look a user up by email before any tenant is known. They are protected by application logic (every query is by the authenticated user's id, or by a 256-bit token hash) and by the restricted role's privileges.
+
+**What RLS does and does not protect against.** It turns a *forgotten filter* or a *wrong id* in application code into "no rows" instead of a data leak, and it makes SQL injection far less damaging (no DDL, no TRUNCATE, no other tenants' rows unless the attacker also forges the context). It does **not** protect against an attacker who can run arbitrary SQL as `revnex_app` *and* calls `set_config` themselves: the API is trusted to set the context only after checking membership. That is why application-level checks (layers 1–2) remain in place.
+
+**Evidence:** `tests/integration/test_rls.py` (25 tests, run as `revnex_app` with raw SQL that bypasses every application filter), plus the whole integration suite, which runs the API under RLS.
 
 ## 4. Conventions
 
@@ -99,7 +140,8 @@ This is recorded as planned hardening (see [roadmap.md](roadmap.md)). The three 
 
 ## 5. Connection management
 
-- **Async engine (asyncpg)** with a pool: `DATABASE_POOL_SIZE` (5) + `DATABASE_MAX_OVERFLOW` (10), `pool_pre_ping`.
+- **Async engine (asyncpg)** with a pool: `DATABASE_POOL_SIZE` (5) + `DATABASE_MAX_OVERFLOW` (10), `pool_pre_ping`. Every new connection is checked for a privileged role (section 3a).
+- **Tenant context per transaction** (`app/db/tenancy.py`, section 3b).
 - **One session per request** (`get_db_session`). Services `commit()` at the end of a unit of work; any exception before that rolls everything back. Lead conversion and registration rely on this for atomicity.
 - **Row locks** (`SELECT … FOR UPDATE`) where races matter: refresh-token rotation, the "last owner" check, lead conversion, reset tokens.
 - **Timeouts:** connect (`DATABASE_CONNECT_TIMEOUT_SECONDS`) and readiness (`READINESS_TIMEOUT_SECONDS`).
@@ -110,15 +152,16 @@ This is recorded as planned hardening (see [roadmap.md](roadmap.md)). The three 
 cd backend
 .\.venv\Scripts\Activate.ps1
 
-alembic upgrade head                                  # apply all migrations (safe to repeat)
-alembic current                                       # should print: 0002 (head)
+alembic upgrade head                                  # apply all migrations as the OWNER (MIGRATION_DATABASE_URL); safe to repeat
+python -m app.db.provision                            # give revnex_app its password from DATABASE_URL (safe to repeat)
+alembic current                                       # should print: 0003 (head)
 alembic history                                       # list all revisions
 alembic check                                         # fails if models changed without a migration
 alembic revision --autogenerate -m "add opportunities"  # generate a new migration from model changes
 alembic upgrade head --sql                            # print the SQL without running it
 ```
 
-> ⚠️ `alembic downgrade` on `0002` **drops the Sprint 2 tables and their data**. Only run it against a disposable database (CI and the `revnex_test` database do this to prove migrations are reversible).
+> ⚠️ `alembic downgrade` on `0002` **drops the Sprint 2 tables and their data**. Downgrading `0003` removes RLS and the grants (data is kept; the role stays because other databases may use it). Only run it against a disposable database (CI and the `revnex_test` database do this to prove migrations are reversible).
 
 ### How to add a table
 
@@ -127,7 +170,9 @@ alembic upgrade head --sql                            # print the SQL without ru
 3. `alembic revision --autogenerate -m "…"`, then **read the generated file**: autogenerate is a draft, not gospel.
 4. `alembic upgrade head`; on the **test** database also run `alembic downgrade -1` and `alembic upgrade head`.
 5. `alembic check` must say "No new upgrade operations detected".
-6. Commit the model and the migration together.
+6. **Grant the runtime role** exactly the privileges the API needs (`GRANT SELECT, INSERT … ON new_table TO revnex_app`) in the same migration. Autogenerate does not do this; without it the API gets "permission denied" (the integration tests catch it, because they run as `revnex_app`).
+7. **Organization-owned table?** `ENABLE` + `FORCE ROW LEVEL SECURITY` and add the four policies (copy the pattern in migration `0003`), and add the table to `test_rls.py`.
+8. Commit the model and the migration together.
 
 ### Rules
 
@@ -137,4 +182,4 @@ alembic upgrade head --sql                            # print the SQL without ru
 
 ## 7. Test database
 
-Integration tests use a **separate database, `revnex_test`**, in the same Docker PostgreSQL. The fixtures **refuse to run unless the database name ends in `_test`**, because they empty every table between tests. They apply the real Alembic migrations (never `create_all`). See [development-guide.md](development-guide.md#6-testing-and-code-quality).
+Integration tests use a **separate database, `revnex_test`**, in the same Docker PostgreSQL, with **two logins**: the owner (`REVNEX_TEST_DATABASE_URL`, used to migrate, empty tables and inspect all tenants) and `revnex_app` (`REVNEX_TEST_APP_DATABASE_URL`, used by the API under test, so every API test also runs under RLS). The fixtures **refuse to run unless the database name ends in `_test`**, because they empty every table between tests. They apply the real Alembic migrations (never `create_all`). See [development-guide.md](development-guide.md#6-testing-and-code-quality).

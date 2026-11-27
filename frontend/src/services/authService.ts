@@ -1,4 +1,5 @@
 import type {
+  AuthSessionInfo,
   AuthTokenResponse,
   ForgotPasswordResponse,
   MeResponse,
@@ -61,6 +62,23 @@ export async function changePassword(
     new_password: newPassword,
   })
   return data
+}
+
+/** The user's active sessions (signed-in devices). */
+export async function listSessions(signal?: AbortSignal): Promise<AuthSessionInfo[]> {
+  const { data } = await apiClient.get<AuthSessionInfo[]>('/auth/sessions', signal ? { signal } : {})
+  return data
+}
+
+/** Sign out one device; its tokens stop working immediately. */
+export async function revokeSession(sessionId: string): Promise<void> {
+  await apiClient.delete(`/auth/sessions/${encodeURIComponent(sessionId)}`)
+}
+
+/** Sign out every device except this one. Returns how many were signed out. */
+export async function revokeOtherSessions(): Promise<number> {
+  const { data } = await apiClient.post<{ revoked: number }>('/auth/sessions/revoke-others')
+  return data.revoked
 }
 
 /** Development only: emails captured by the backend's dev outbox. */

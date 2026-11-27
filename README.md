@@ -9,7 +9,7 @@ REVNEX is a multi-tenant B2B SaaS platform that will help revenue teams unify cu
 First Touch → Lead → Qualification → Opportunity → Customer → Onboarding → Adoption → Retention → Renewal
 ```
 
-> **Status: Sprint 2 — Identity, multi-tenancy & core CRM** (awaiting owner review). Users can register, sign in, create and switch organizations, invite colleagues with roles, and manage companies, contacts and leads (including lead conversion). Every number on the dashboard comes from the selected organization's real data. Integrations, pipeline, AI agents and analytics are honest "coming soon" screens.
+> **Status: Sprint 2.5 — Security hardening** (awaiting owner review), on top of **Sprint 2 — Identity, multi-tenancy & core CRM**. Users can register, sign in, create and switch organizations, invite colleagues with roles, and manage companies, contacts and leads (including lead conversion). Every number on the dashboard comes from the selected organization's real data. Integrations, pipeline, AI agents and analytics are honest "coming soon" screens.
 
 ## What works today
 
@@ -18,7 +18,8 @@ First Touch → Lead → Qualification → Opportunity → Customer → Onboardi
 | **Accounts** | Register, sign in/out, password reset (dev outbox until an email provider is connected), change password |
 | **Security** | Argon2id passwords; 15-minute JWT access tokens; rotating HttpOnly refresh cookie with reuse detection; CSRF header; rate limiting; audit log |
 | **Organizations** | Many organizations per user, organization switcher, invitations, Owner/Admin/Manager/Member roles, suspension, ownership transfer, last-owner protection |
-| **Tenant isolation** | Every request checks your membership; every query is scoped to the organization; PostgreSQL composite foreign keys reject cross-organization links |
+| **Tenant isolation** | Every request checks your membership; every query is scoped to the organization; PostgreSQL composite foreign keys reject cross-organization links; **PostgreSQL Row-Level Security** hides other organizations' rows from the API's restricted database role |
+| **Sessions** | See and sign out your devices; throttling after repeated failed sign-ins; cleanup command for expired sessions and tokens |
 | **CRM** | Companies, contacts and leads with search, filters, sorting, pagination; duplicate detection by domain/email; transactional lead → contact (+ company) conversion |
 
 ---
@@ -53,8 +54,9 @@ Prerequisites: Python 3.12+, Node.js 20.19+ (24 recommended), Git, and **Docker 
 Copy-Item .env.example .env
 Copy-Item backend\.env.example backend\.env
 Copy-Item frontend\.env.example frontend\.env.local
-#    Then set POSTGRES_PASSWORD (.env + DATABASE_URL in backend\.env) and a JWT_SECRET_KEY in
-#    both files; see docs/development-guide.md section 2.
+#    Then set POSTGRES_PASSWORD (.env + MIGRATION_DATABASE_URL in backend\.env), a different
+#    POSTGRES_APP_PASSWORD (.env + DATABASE_URL in backend\.env, user revnex_app) and a
+#    JWT_SECRET_KEY in both files; see docs/development-guide.md section 2.
 
 # 2. Start PostgreSQL + Redis in Docker
 docker compose up -d
@@ -64,7 +66,8 @@ cd backend
 py -3.13 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements-dev.txt
-alembic upgrade head
+alembic upgrade head                                # as the database owner
+python -m app.db.provision                          # restricted API role gets its password
 uvicorn app.main:create_app --factory --reload      # http://localhost:8000/docs
 
 # 4. Frontend (new terminal)
@@ -103,4 +106,4 @@ The full step-by-step guide, including troubleshooting, is in [docs/development-
 ## Security notes
 
 - No real credentials are committed. `.env` files are git-ignored; only `.env.example` templates are tracked.
-- Authentication, RBAC and tenant isolation are implemented and tested, but this build is **not ready for public deployment**: there is no email provider (so no email verification), no HTTPS setup, and PostgreSQL Row-Level Security is not enabled yet. See [docs/roadmap.md](docs/roadmap.md#deferred-from-sprint-2-known-gaps-not-hidden). No compliance certification (SOC 2, GDPR…) is claimed.
+- Authentication, RBAC, tenant isolation and PostgreSQL Row-Level Security are implemented and tested, and the API runs as a restricted database role. This build is still **not ready for public deployment**: there is no email provider (so no email verification or security emails), no multi-factor authentication, and no HTTPS setup. See [docs/roadmap.md](docs/roadmap.md#deferred-from-sprint-2-known-gaps-not-hidden). No compliance certification (SOC 2, GDPR…) is claimed.

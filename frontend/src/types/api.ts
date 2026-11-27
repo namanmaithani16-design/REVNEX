@@ -63,6 +63,16 @@ export interface OutboxMessage {
   created_at: string
 }
 
+/** One signed-in device (GET /auth/sessions). Never contains tokens. */
+export interface AuthSessionInfo {
+  id: string
+  created_at: string
+  last_used_at: string | null
+  expires_at: string
+  user_agent: string | null
+  current: boolean
+}
+
 export interface RegisterInput {
   email: string
   password: string

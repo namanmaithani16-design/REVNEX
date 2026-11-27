@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppError, NotFoundError, PermissionDeniedError
 from app.db.session import DbSession
+from app.db.tenancy import set_current_organization
 from app.modules.identity.dependencies import CurrentAuth, CurrentAuthDep
 from app.modules.identity.models import User
 from app.modules.organizations.models import (
@@ -121,6 +122,9 @@ async def load_organization_context(
             code="membership_inactive",
             details={"status": membership.status},
         )
+    # Membership verified: tell PostgreSQL which tenant this request acts on,
+    # so Row-Level Security only shows that organization's rows.
+    await set_current_organization(session, organization.id)
     return OrganizationContext(
         user=auth.user,
         session_id=auth.session_id,

@@ -62,7 +62,13 @@ class Settings(BaseSettings):
 
     # --- PostgreSQL --------------------------------------------------------
     # Wrapped in SecretStr so the password is never printed by accident.
+    # DATABASE_URL is the API's RUNTIME login: the restricted role
+    # ``revnex_app`` (no superuser, no DDL, subject to Row-Level Security).
+    # The API refuses to use a privileged role (see app/db/session.py).
     database_url: SecretStr
+    # The database OWNER, used only by Alembic and `python -m app.db.provision`.
+    # Never given to the running API.
+    migration_database_url: SecretStr | None = None
     database_pool_size: int = Field(default=5, ge=1, le=100)
     database_max_overflow: int = Field(default=10, ge=0, le=100)
     database_pool_timeout_seconds: float = Field(default=30.0, gt=0)
@@ -117,6 +123,17 @@ class Settings(BaseSettings):
     auth_rate_limit_attempts: int = Field(default=10, ge=1, le=10000)
     auth_rate_limit_window_seconds: int = Field(default=300, ge=1, le=86400)
 
+    # Failed sign-ins per account before it is temporarily throttled (429),
+    # counted per email address whether or not the account exists.
+    login_failure_limit: int = Field(default=5, ge=1, le=10000)
+    login_failure_window_seconds: int = Field(default=900, ge=60, le=86400)
+
+    # --- Expired session / token cleanup (python -m app.modules.identity.cleanup)
+    # Ended sessions and used/expired tokens are kept this long (forensics,
+    # reuse detection), then deleted in batches.
+    auth_cleanup_retention_days: int = Field(default=7, ge=0, le=365)
+    auth_cleanup_batch_size: int = Field(default=1000, ge=1, le=50000)
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_cors_origins(cls, value: object) -> object:
@@ -124,9 +141,11 @@ class Settings(BaseSettings):
             return [origin.strip().rstrip("/") for origin in value.split(",") if origin.strip()]
         return value
 
-    @field_validator("database_url")
+    @field_validator("database_url", "migration_database_url")
     @classmethod
-    def _validate_database_url(cls, value: SecretStr) -> SecretStr:
+    def _validate_database_url(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
         raw = value.get_secret_value()
         PostgresDsn(raw)  # raises a ValidationError if it is not a valid PostgreSQL URL
         if not raw.startswith("postgresql+asyncpg://"):

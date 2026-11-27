@@ -11,6 +11,7 @@ import { checkPassword, PASSWORD_MIN_LENGTH } from '../../lib/forms'
 import { formatDateTime, fullName } from '../../lib/labels'
 import { getErrorMessage } from '../../services/apiClient'
 import { changePassword } from '../../services/authService'
+import { SessionsPanel } from './SessionsPanel'
 
 export function AccountSettings() {
   const { user } = useAuth()
@@ -81,6 +82,7 @@ export function AccountSettings() {
           </div>
         </form>
       </Panel>
+      <SessionsPanel />
     </div>
   )
 }

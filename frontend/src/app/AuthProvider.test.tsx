@@ -1,5 +1,6 @@
 import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { AxiosError, AxiosHeaders } from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useAuth } from '../hooks/useAuth'
@@ -26,12 +27,23 @@ function Probe() {
   return (
     <div>
       <p data-testid="status">{auth.status}</p>
+      <p data-testid="ended">{String(auth.sessionEnded)}</p>
       <p data-testid="org">{auth.activeOrganization?.organization_name ?? 'none'}</p>
       <p data-testid="can-create">{String(auth.can('companies:create'))}</p>
       <button type="button" onClick={() => { auth.selectOrganization('org-b') }}>Switch to B</button>
       <button type="button" onClick={() => { auth.selectOrganization('org-c') }}>Switch to C</button>
     </div>
   )
+}
+
+function refreshError(code: string) {
+  return new AxiosError('Request failed', 'ERR_BAD_REQUEST', undefined, undefined, {
+    data: { error: { code, message: 'x' } },
+    status: 401,
+    statusText: '',
+    headers: {},
+    config: { headers: new AxiosHeaders() },
+  })
 }
 
 beforeEach(() => {
@@ -58,12 +70,23 @@ describe('AuthProvider', () => {
   })
 
   it('becomes anonymous when there is no valid session', async () => {
-    vi.mocked(authService.refreshSession).mockRejectedValue(new Error('401'))
+    vi.mocked(authService.refreshSession).mockRejectedValue(refreshError('refresh_token_missing'))
     render(<AuthProvider><Probe /></AuthProvider>)
     await waitFor(() => {
       expect(screen.getByTestId('status')).toHaveTextContent('anonymous')
     })
     expect(authService.getMe).not.toHaveBeenCalled()
+    // Never signed in on this browser: no "your session ended" message.
+    expect(screen.getByTestId('ended')).toHaveTextContent('false')
+  })
+
+  it('reports an ended session when the refresh cookie is rejected on load', async () => {
+    vi.mocked(authService.refreshSession).mockRejectedValue(refreshError('invalid_refresh_token'))
+    render(<AuthProvider><Probe /></AuthProvider>)
+    await waitFor(() => {
+      expect(screen.getByTestId('status')).toHaveTextContent('anonymous')
+    })
+    expect(screen.getByTestId('ended')).toHaveTextContent('true')
   })
 
   it('remembers the last organization, if still active', async () => {
@@ -105,5 +128,6 @@ describe('AuthProvider', () => {
       notifySessionEnded()
     })
     expect(screen.getByTestId('status')).toHaveTextContent('anonymous')
+    expect(screen.getByTestId('ended')).toHaveTextContent('true')
   })
 })

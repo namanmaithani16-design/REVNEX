@@ -57,6 +57,7 @@ def make_settings(**overrides: object) -> Settings:
         "email_backend": "dev_outbox",
         # Rate limiting has dedicated tests; other tests must not trip it.
         "auth_rate_limit_attempts": 10_000,
+        "login_failure_limit": 10_000,
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[call-arg]

@@ -39,8 +39,19 @@ These copies are **git-ignored**. Never commit them.
    -join ((48..57)+(65..90)+(97..122) | Get-Random -Count 32 | ForEach-Object {[char]$_})
    ```
 2. In **`.env`** set `POSTGRES_PASSWORD=<that password>`.
-3. In **`backend\.env`** put the **same** password into `DATABASE_URL`:
+3. In **`backend\.env`** put the **same** password into `MIGRATION_DATABASE_URL` (the database *owner*, used only for migrations):
    `postgresql+asyncpg://revnex:<that password>@127.0.0.1:5433/revnex`
+
+### Set the restricted API role's password (Sprint 2.5)
+
+The API does **not** use the owner login. It connects as `revnex_app`, a role that cannot change the schema and that PostgreSQL Row-Level Security applies to (see [database-design.md](database-design.md#3a-database-roles-least-privilege-sprint-25)).
+
+1. Generate a **second, different** password the same way (letters and digits, at least 16 characters).
+2. In **`.env`** set `POSTGRES_APP_PASSWORD=<second password>`.
+3. In **`backend\.env`** set `DATABASE_URL=postgresql+asyncpg://revnex_app:<second password>@127.0.0.1:5433/revnex`
+4. After `alembic upgrade head` (section 3), run `python -m app.db.provision` once. It gives `revnex_app` that password and checks it is not privileged.
+
+> The API **refuses** to use a superuser/owner login: readiness reports `"database":"unavailable"` and the log says "Refusing database connection". If you see that, `DATABASE_URL` still points at `revnex`.
 
 > ⚠️ PostgreSQL saves the password **the first time its data volume is created**. Changing `.env` later does **not** change it. See "password authentication failed" in Troubleshooting.
 
@@ -60,7 +71,8 @@ Never reuse these values anywhere else, and never commit them.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `revnex` / *(required)* / `revnex` | Database credentials, applied when the volume is first created |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `revnex` / *(required)* / `revnex` | Database **owner** credentials, applied when the volume is first created; used only by the `migrate` job |
+| `POSTGRES_APP_PASSWORD` | *(required)* | Password of the restricted runtime role `revnex_app` used by the backend container (same value as in `backend\.env`, because both talk to the same PostgreSQL) |
 | `POSTGRES_HOST_PORT` | `5433` | Port Windows uses to reach Docker PostgreSQL |
 | `REDIS_HOST_PORT` | `6379` | Port Windows uses to reach Docker Redis |
 | `BACKEND_HOST_PORT` / `FRONTEND_HOST_PORT` | `8000` / `3000` | Ports for the containerized app (Mode 2) |
@@ -79,7 +91,8 @@ Containers do **not** read `DATABASE_URL`/`REDIS_URL` from `.env`. `infrastructu
 | `LOG_FORMAT` | `json` | `json` (machines) or `console` (humans) |
 | `DOCS_ENABLED` | `true` | Serve `/docs`, `/redoc`, `/openapi.json` |
 | `CORS_ORIGINS` | *(empty)* | Comma-separated browser origins; `*` is rejected |
-| `DATABASE_URL` | *(required)* | `postgresql+asyncpg://revnex:<password>@127.0.0.1:5433/revnex` |
+| `DATABASE_URL` | *(required)* | The API's **runtime** login: `postgresql+asyncpg://revnex_app:<app password>@127.0.0.1:5433/revnex`. A privileged role is refused |
+| `MIGRATION_DATABASE_URL` | *(required for migrations)* | The database **owner**: `postgresql+asyncpg://revnex:<password>@127.0.0.1:5433/revnex`. Used only by `alembic` and `python -m app.db.provision` |
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | Connection pool sizing |
 | `DATABASE_CONNECT_TIMEOUT_SECONDS` | `5` | Give up connecting after this long |
 | `DATABASE_ECHO` | `false` | Log all SQL (never in production; enforced) |
@@ -97,6 +110,8 @@ Containers do **not** read `DATABASE_URL`/`REDIS_URL` from `.env`. `infrastructu
 | `EMAIL_BACKEND` | `disabled` | `disabled` (nothing is sent; the API says so) or `dev_outbox` (development/test only) |
 | `FRONTEND_BASE_URL` | `http://localhost:5173` | Where links in emails point |
 | `AUTH_RATE_LIMIT_ATTEMPTS` / `_WINDOW_SECONDS` | `10` / `300` | Attempts per window for login, register and password reset |
+| `LOGIN_FAILURE_LIMIT` / `LOGIN_FAILURE_WINDOW_SECONDS` | `5` / `900` | Failed sign-ins per email before it is temporarily blocked (`429 login_throttled`) |
+| `AUTH_CLEANUP_RETENTION_DAYS` / `AUTH_CLEANUP_BATCH_SIZE` | `7` / `1000` | Session/token cleanup: keep ended sessions this long; rows deleted per batch |
 
 **`frontend/.env.local`**
 
@@ -118,8 +133,9 @@ cd backend
 py -3.13 -m venv .venv                   # first time only
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements-dev.txt      # first time / after dependency changes
-alembic upgrade head                     # apply database migrations (safe to repeat)
-alembic current                          # should print: 0002 (head)
+alembic upgrade head                     # apply database migrations as the owner (safe to repeat)
+python -m app.db.provision               # give revnex_app its password (safe to repeat)
+alembic current                          # should print: 0003 (head)
 uvicorn app.main:create_app --factory --reload
 ```
 Open http://localhost:8000/docs. `GET /api/v1/health/ready` should return `200` with `"database":"ok","redis":"ok"`.
@@ -136,6 +152,11 @@ Open **http://localhost:5173** (use `localhost`, not `127.0.0.1`, so the page an
 
 **Trying the password reset locally:** with `EMAIL_BACKEND=dev_outbox`, request a reset on the "Forgot password" page, then open **http://localhost:5173/dev/outbox** and click the link. No real email is sent.
 
+**Session cleanup** (expired sessions and tokens; schedule it hourly, see [architecture.md](architecture.md#sessions-devices-and-cleanup-sprint-25)):
+```powershell
+python -m app.modules.identity.cleanup   # prints how many rows were deleted; safe to repeat
+```
+
 **Trying multiple organizations / roles:** register a second account in a private window, then in the first account go to *Settings → Members & roles* and invite the second email. The second user accepts under *Settings → Organizations* and can then switch organizations in the top bar.
 
 ## 4. Mode 2: everything in Docker
@@ -146,7 +167,7 @@ docker compose --profile app up -d --build --wait
 
 - Frontend: http://localhost:3000 (nginx serves the app and forwards `/api` to the backend)
 - API docs: http://localhost:8000/docs
-- The `migrate` container runs `alembic upgrade head` once and **exits with code 0**. That is expected.
+- The `migrate` container runs `alembic upgrade head` **as the owner**, then `python -m app.db.provision`, and **exits with code 0**. That is expected. Only `migrate` receives the owner login; the `backend` container gets only `revnex_app`.
 
 If your Windows backend from Mode 1 is still running on port 8000, stop it first, or publish the container on another port: `$env:BACKEND_HOST_PORT="8002"; docker compose --profile app up -d --build --wait`.
 
@@ -184,14 +205,15 @@ Most Sprint 2 tests (auth, organizations, RBAC, **tenant isolation**, CRM) are i
 "CREATE DATABASE revnex_test OWNER revnex;" | docker compose exec -T postgres psql -U revnex -d revnex
 ```
 
-**Run them:**
+**Run them** (two logins, like production: the owner sets up and inspects, the API runs as `revnex_app` under Row-Level Security):
 ```powershell
-$env:REVNEX_TEST_DATABASE_URL = "postgresql+asyncpg://revnex:<password>@127.0.0.1:5433/revnex_test"
-$env:REVNEX_TEST_REDIS_URL = "redis://127.0.0.1:6379/15"    # Redis DB 15 keeps test keys apart
-pytest -rs                                                # -rs lists any skipped test and why
+$env:REVNEX_TEST_DATABASE_URL     = "postgresql+asyncpg://revnex:<password>@127.0.0.1:5433/revnex_test"
+$env:REVNEX_TEST_APP_DATABASE_URL = "postgresql+asyncpg://revnex_app:<app password>@127.0.0.1:5433/revnex_test"
+$env:REVNEX_TEST_REDIS_URL        = "redis://127.0.0.1:6379/15"    # Redis DB 15 keeps test keys apart
+pytest -rs                                                       # -rs lists any skipped test and why
 ```
 
-> 🛡️ The fixtures **refuse to run** unless the database name ends in `_test`, because they delete all rows between tests. They migrate it with Alembic automatically.
+> 🛡️ The fixtures **refuse to run** unless the database name ends in `_test`, because they delete all rows between tests. They migrate it with Alembic automatically. The `revnex_app` password must already be provisioned (`python -m app.db.provision` with `DATABASE_URL`/`MIGRATION_DATABASE_URL` pointing at any database of the same server); the tests never change roles or passwords.
 
 **Frontend** (`frontend/`):
 ```powershell
@@ -222,6 +244,13 @@ alembic upgrade head
 | "Email delivery is not configured" on Forgot password | `EMAIL_BACKEND=disabled` | Expected without an email provider. Locally use `EMAIL_BACKEND=dev_outbox` and open `/dev/outbox` |
 | `403 membership_inactive` | Your membership is suspended or the invitation is not accepted | Accept the invitation (Settings → Organizations) or ask an admin to reactivate you |
 | Integration tests abort: "test database name … must end with '_test'" | `REVNEX_TEST_DATABASE_URL` points at a real database | Point it at `…/revnex_test` |
+| Integration tests abort: `REVNEX_TEST_APP_DATABASE_URL is not set` | Sprint 2.5 tests the API as the restricted role | Set it (section 6) |
+| Readiness `"database":"unavailable"`, log: "Refusing database connection … superuser" | `DATABASE_URL` uses the owner (`revnex`) | Use `revnex_app` in `DATABASE_URL`, the owner in `MIGRATION_DATABASE_URL` (section 2) |
+| `password authentication failed for user "revnex_app"` | Role not provisioned yet, or the password differs from `DATABASE_URL` | `alembic upgrade head`, then `python -m app.db.provision` |
+| `alembic`: `MIGRATION_DATABASE_URL is not set` | Migrations run as the owner, not the API role | Add `MIGRATION_DATABASE_URL` to `backend\.env` |
+| API: `permission denied for table …` | A new table's migration forgot `GRANT … TO revnex_app` | Add the grant in the migration (database-design.md, "How to add a table") |
+| `429 login_throttled` | 5 failed sign-ins for that email in 15 minutes | Wait for `Retry-After`, or reset the password (clears it) |
+| Vitest: every file fails with "failed to find the current suite" (in `src/test/setup.ts`) | The terminal's current folder starts with a lowercase drive letter (`c:\…`), so Node loads two copies of Vitest | `cd C:\Users\…\REVNEX\frontend` (uppercase `C:`) and run `npm test` again |
 | `alembic check` reports new operations | A model changed without a migration | `alembic revision --autogenerate -m "…"`, review, commit |
 | `docker` is not recognized | Docker Desktop not installed, or terminal opened before install | Install it (section 1), start it, open a **new** terminal |
 | `docker version` shows no *Server* / "cannot connect to the Docker daemon" | Docker Desktop is not running | Start Docker Desktop, wait for "Engine running" |

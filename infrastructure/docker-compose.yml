@@ -14,6 +14,11 @@
 #
 # All published ports bind to 127.0.0.1 only, so nothing is reachable from
 # other machines on your network.
+#
+# Database logins (Sprint 2.5, least privilege):
+#   POSTGRES_USER     owner/superuser: used ONLY by the one-off `migrate` job
+#   revnex_app        restricted runtime role (no DDL, Row-Level Security
+#                     applies): the ONLY login the `backend` container gets
 
 name: revnex
 
@@ -23,7 +28,8 @@ x-backend-environment: &backend-environment
   LOG_FORMAT: json
   # Inside Docker the database host is the service name "postgres" on port
   # 5432 — not localhost:5433, which is only how Windows reaches it.
-  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-revnex}:${POSTGRES_PASSWORD:?not set. Create the root .env (Copy-Item .env.example .env) and run 'docker compose' from the repository root}@postgres:5432/${POSTGRES_DB:-revnex}
+  # The runtime login: the restricted role created by migration 0003.
+  DATABASE_URL: postgresql+asyncpg://revnex_app:${POSTGRES_APP_PASSWORD:?not set. Add POSTGRES_APP_PASSWORD to the root .env (see .env.example)}@postgres:5432/${POSTGRES_DB:-revnex}
   REDIS_URL: redis://redis:6379/0
   CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
   JWT_SECRET_KEY: ${JWT_SECRET_KEY:?not set. Add JWT_SECRET_KEY to the root .env (see .env.example)}
@@ -68,14 +74,17 @@ services:
       timeout: 3s
       retries: 10
 
-  # One-off job: applies database migrations, then exits.
+  # One-off job: applies database migrations as the OWNER, gives the
+  # restricted runtime role its password, then exits.
   migrate:
     profiles: ["app"]
     build:
       context: ../backend
     image: revnex-backend:local
-    command: ["alembic", "upgrade", "head"]
-    environment: *backend-environment
+    command: ["sh", "-c", "alembic upgrade head && python -m app.db.provision"]
+    environment:
+      <<: *backend-environment
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-revnex}:${POSTGRES_PASSWORD:?not set. Create the root .env (Copy-Item .env.example .env) and run 'docker compose' from the repository root}@postgres:5432/${POSTGRES_DB:-revnex}
     depends_on:
       postgres:
         condition: service_healthy
