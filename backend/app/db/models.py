@@ -9,6 +9,7 @@ from app.modules.activities import models as activities_models  # noqa: F401
 from app.modules.audit import models as audit_models  # noqa: F401
 from app.modules.companies import models as companies_models  # noqa: F401
 from app.modules.contacts import models as contacts_models  # noqa: F401
+from app.modules.engagement import models as engagement_models  # noqa: F401
 from app.modules.identity import models as identity_models  # noqa: F401
 from app.modules.integrations import models as integrations_models  # noqa: F401
 from app.modules.leads import models as leads_models  # noqa: F401

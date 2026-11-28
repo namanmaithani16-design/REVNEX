@@ -296,3 +296,112 @@ async def test_pooled_connections_never_leak_tenant_context(
             assert await session.scalar(company_count) == 0
     finally:
         await database.dispose()
+
+
+# --- Engagement snapshots (Sprint 4C): tenant-scoped AND append-only ----------------
+
+
+@pytest.fixture
+async def scored(tenants: tuple[Tenant, Tenant]) -> tuple[Tenant, Tenant]:
+    """One engagement snapshot per tenant (written by the activity hook)."""
+    for tenant in tenants:
+        response = await tenant.owner.post(
+            "/api/v1/activities",
+            json={
+                "activity_type": "email",
+                "title": "Follow-up",
+                "occurred_at": "2026-11-21T10:00:00+00:00",
+                "company_id": tenant.company["id"],
+            },
+        )
+        assert response.status_code == 201, response.text
+    return tenants
+
+
+async def test_engagement_snapshots_are_tenant_scoped(
+    app_database: Database, database: Database, scored: tuple[Tenant, Tenant]
+) -> None:
+    a, b = scored
+    async with database.engine.connect() as owner:
+        own = await _count(owner, "engagement_snapshots", "organization_id = :a", a=a.org)
+        assert own > 0 and await _count(
+            owner, "engagement_snapshots", "organization_id = :b", b=b.org
+        )
+    async with app_database.engine.connect() as connection:
+        assert await _count(connection, "engagement_snapshots") == 0  # no context
+    async with app_database.engine.connect() as connection:
+        await _as_tenant(connection, str(uuid.uuid4()))
+        assert await _count(connection, "engagement_snapshots") == 0  # unknown organization
+    async with app_database.engine.connect() as connection:
+        await _as_tenant(connection, a.org)
+        assert await _count(connection, "engagement_snapshots") == own  # only A's rows
+        assert (
+            await _count(connection, "engagement_snapshots", "organization_id = :b", b=b.org) == 0
+        )
+
+
+async def test_engagement_snapshots_reject_cross_tenant_inserts(
+    app_database: Database, scored: tuple[Tenant, Tenant]
+) -> None:
+    a, b = scored
+    async with app_database.engine.connect() as connection:
+        await _as_tenant(connection, a.org)
+        with pytest.raises(DBAPIError, match="row-level security"):
+            await connection.execute(
+                text(
+                    "INSERT INTO engagement_snapshots (id, organization_id, company_id, "
+                    "model_version, status, factors, coverage, window_start, as_of, trigger) "
+                    "VALUES (gen_random_uuid(), :b, :company, 'engagement-v1', "
+                    "'insufficient_data', '[]', '{}', now(), now(), 'daily_refresh')"
+                ),
+                {"b": b.org, "company": b.company["id"]},
+            )
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE engagement_snapshots SET score = 100",
+        "DELETE FROM engagement_snapshots",
+        "TRUNCATE engagement_snapshots",
+    ],
+)
+async def test_engagement_snapshots_are_append_only_for_the_runtime_role(
+    app_database: Database, scored: tuple[Tenant, Tenant], statement: str
+) -> None:
+    a, _ = scored
+    async with app_database.engine.connect() as connection:
+        await _as_tenant(connection, a.org)  # even the tenant's OWN rows
+        with pytest.raises(DBAPIError, match="permission denied"):
+            await connection.execute(text(statement))
+
+
+async def test_engagement_candidates_function_is_narrow(
+    runtime: AsyncConnection, scored: tuple[Tenant, Tenant]
+) -> None:
+    a, b = scored
+    row = (
+        await runtime.execute(
+            text(
+                "SELECT p.prosecdef, p.proconfig, "
+                "has_function_privilege('revnex_app', p.oid, 'EXECUTE'), "
+                "coalesce(array_to_string(p.proacl, ','), '') "
+                "FROM pg_proc p WHERE p.proname = 'revnex_engagement_candidates'"
+            )
+        )
+    ).one()
+    assert row[0] is True  # SECURITY DEFINER
+    assert any(setting.startswith("search_path=") for setting in row[1])
+    assert row[2] is True
+    assert not any(entry.startswith("=") for entry in row[3].split(",") if entry)  # not PUBLIC
+    # Without any tenant context it returns identifiers only: both tenants' companies.
+    result = await runtime.execute(
+        text(
+            "SELECT * FROM public.revnex_engagement_candidates("
+            "'engagement-v1', now() - interval '3650 days', now() + interval '1 day', "
+            "NULL, NULL, 1000)"
+        )
+    )
+    assert list(result.keys()) == ["organization_id", "company_id"]
+    pairs = {(str(r[0]), str(r[1])) for r in result}
+    assert {(a.org, a.company["id"]), (b.org, b.company["id"])} <= pairs

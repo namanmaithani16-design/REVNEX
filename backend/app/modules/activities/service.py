@@ -23,6 +23,7 @@ from app.modules.activities.schemas import (
 from app.modules.audit.service import AuditEventType, record_event
 from app.modules.companies.service import require_company_in_org
 from app.modules.contacts.service import require_contact_in_org
+from app.modules.engagement.service import refresh_companies
 from app.modules.leads.models import Lead
 from app.modules.opportunities.models import Opportunity
 from app.modules.organizations.dependencies import OrganizationContext
@@ -166,6 +167,8 @@ async def create_activity(
         # Type and source only: titles and descriptions are customer content.
         metadata={"activity_type": activity.activity_type, "source": activity.source},
     )
+    # Engagement history: re-snapshot the company (only if its result changed).
+    await refresh_companies(session, ctx.organization_id, [activity.company_id])
     await session.commit()
     return activity
 
@@ -266,6 +269,7 @@ async def update_activity(
     if "owner_user_id" in changes and changes["owner_user_id"] != activity.owner_user_id:
         await check_record_owner(session, ctx, changes["owner_user_id"])
     changed = [key for key, value in changes.items() if getattr(activity, key) != value]
+    company_before = activity.company_id
     for key in changed:
         setattr(activity, key, changes[key])
     if changed:
@@ -280,6 +284,8 @@ async def update_activity(
             resource_id=activity.id,
             metadata={"changed_fields": sorted(changed), "activity_type": activity.activity_type},
         )
+        # Both companies when the activity moved (before/after history stays exact).
+        await refresh_companies(session, ctx.organization_id, [company_before, activity.company_id])
     await session.commit()
     return activity
 
@@ -300,5 +306,8 @@ async def delete_activity(
         resource_id=activity.id,
         metadata={"activity_type": activity.activity_type, "source": activity.source},
     )
+    company_id = activity.company_id
     await session.delete(activity)
+    await session.flush()
+    await refresh_companies(session, ctx.organization_id, [company_id])
     await session.commit()

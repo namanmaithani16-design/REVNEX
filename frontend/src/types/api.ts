@@ -423,3 +423,55 @@ export interface Activity {
   /** occurred_at is in the future: planned, not completed. */
   is_scheduled: boolean
 }
+
+// --- Engagement (Sprint 4C, engagement-v1) -------------------------------------------------
+
+export type EngagementStatus = 'scored' | 'insufficient_data'
+export type EngagementCategory = 'low' | 'medium' | 'high'
+export type EngagementFactorKey = 'volume' | 'recency' | 'consistency' | 'breadth'
+
+export interface EngagementFactor {
+  key: EngagementFactorKey
+  /** Rounded to one decimal; the score rounds the unrounded sum. */
+  points: number
+  max_points: number
+  explanation: string
+  inputs: Record<string, unknown>
+}
+
+export interface EngagementCoverage {
+  counted_touches: number
+  activities_in_window: number
+  excluded_scheduled: number
+  excluded_notes: number
+  sources: string[]
+  confidence: 'low' | 'normal'
+  note: string
+}
+
+export interface EngagementChange {
+  previous_status: EngagementStatus
+  previous_score: number | null
+  previous_category: EngagementCategory | null
+  previous_computed_at: string
+  /** Current minus previous points, only for factors that moved. */
+  factor_deltas: Partial<Record<EngagementFactorKey, number>>
+}
+
+/** Computed fresh from the company's activities on every request. */
+export interface Engagement {
+  company_id: string
+  model_version: string
+  status: EngagementStatus
+  /** null exactly when status is insufficient_data (never a fake 0). */
+  score: number | null
+  category: EngagementCategory | null
+  as_of: string
+  window_start: string
+  last_activity_at: string | null
+  factors: EngagementFactor[]
+  coverage: EngagementCoverage
+  reason: string | null
+  parameters: Record<string, unknown>
+  change: EngagementChange | null
+}

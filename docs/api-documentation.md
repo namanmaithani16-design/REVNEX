@@ -286,6 +286,35 @@ Customer interactions: **calls, meetings, emails, notes**. Separate from the aud
 
 Error codes: `invalid_activity` (422, e.g. a type change that leaves an invalid direction), `inconsistent_associations` (422), `invalid_reference` (422), `not_record_owner` (403).
 
+## 5c. Company engagement (Sprint 4C)
+
+Model **engagement-v1**, company level only. Full methodology and examples: [engagement.md](engagement.md).
+
+| Method & path | Permission | Purpose |
+|---|---|---|
+| `GET /companies/{id}/engagement` | `companies:read` | Current result, computed fresh: `status` (`scored` / `insufficient_data`); `score` 0–100 and `category` (`low`/`medium`/`high`), both `null` when there is not enough data; `factors[]` with points, maximum and a plain-language `explanation`; `coverage` (counted interactions, excluded notes and scheduled activities, sources, `confidence`); `reason`; `window_start`, `as_of`, `last_activity_at`; `model_version` and `parameters`; `change` (compared with the previous different result) |
+| `GET /companies/{id}/engagement/history` | `companies:read` | Append-only snapshots, newest first, paginated (`page`, `page_size`); each has its `trigger` (`activity_change` / `daily_refresh`) and `computed_at` |
+
+Both are read-only (snapshots are written by activity changes and the worker) and return `404` for another organization's company.
+
+Example (`scored`, shortened):
+
+```json
+{
+  "model_version": "engagement-v1", "status": "scored", "score": 97, "category": "high",
+  "factors": [
+    {"key": "volume", "points": 40.0, "max_points": 40, "explanation": "13 weighted touches in 90 days (2 meetings, 1 call, 4 emails; 1 customer-initiated) - full points at 12", "inputs": {"weighted_touches": 13.0}},
+    {"key": "recency", "points": 30.0, "max_points": 30, "explanation": "Last interaction 3 days ago (full points within 7 days, none after 90)", "inputs": {"days_since_last": 3}},
+    {"key": "consistency", "points": 16.7, "max_points": 20, "explanation": "Active in 5 of the last 13 weeks (full points at 6)", "inputs": {"active_weeks": 5}},
+    {"key": "breadth", "points": 10.0, "max_points": 10, "explanation": "3 of 3 interaction types used (meeting, call, email)", "inputs": {"types": ["meeting", "call", "email"]}}
+  ],
+  "coverage": {"counted_touches": 7, "activities_in_window": 7, "excluded_scheduled": 0, "excluded_notes": 0, "sources": ["manual"], "confidence": "normal", "note": "Based on activities logged in REVNEX."},
+  "reason": null, "change": null
+}
+```
+
+Example (`insufficient_data`): `"score": null, "category": null, "factors": []`, `"reason": "0 counted interactions in the last 90 days (at least 2 needed); 3 notes and 1 scheduled activity not counted."`
+
 ## 5a. Integrations (Sprint 3)
 
 All under `/api/v1/integrations`, organization-scoped (`X-Organization-ID`). **No response ever contains an OAuth token.** Full design: [integrations.md](integrations.md).

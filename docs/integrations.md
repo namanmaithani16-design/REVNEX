@@ -72,7 +72,7 @@ REVNEX imports CRM data from **HubSpot** and **Salesforce** into its own compani
 | Webhooks (HubSpot) | v3 HMAC signature, 5-minute timestamp window, constant-time compare, per-event de-duplication, routing by the *verified* account id only |
 | Webhooks (Salesforce) | Outbound Messages are unsigned, so: a per-connection **secret endpoint URL** (256-bit, shown once, only its SHA-256 hash stored, rotatable), the message's `OrganizationId` must be the connected org, per-notification de-duplication, and the message is only a *signal*: data is always fetched with REVNEX's own OAuth credentials (section 6a) |
 | Logs | The request log redacts the secret segment of `/webhooks/salesforce/<secret>`; nginx does not access-log `/api/v1/webhooks/`; the HTTP client library's per-request URL logging is turned off |
-| Cross-tenant lookups | Only three narrow `SECURITY DEFINER` functions, returning identifiers only (see `docs/database-design.md`) |
+| Cross-tenant lookups | Only narrow `SECURITY DEFINER` functions, returning identifiers only: three for integrations, plus `revnex_engagement_candidates` for the daily engagement refresh that the same sweeper runs (Sprint 4C; see `docs/database-design.md` and `docs/engagement.md`) |
 | Rate limiting | Connect/callback 20 per 10 min per user; sync 60/hour per organization; test 10/min per connection; endpoint creation 10 per 10 min per user; webhooks 600/min per IP |
 | Audit | `integration.connect_started`, `integration.connected`, `integration.updated`, `integration.disconnected`, `integration.sync_requested`, `integration.webhook_endpoint_created`, `integration.webhook_endpoint_disabled` |
 

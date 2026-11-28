@@ -23,6 +23,7 @@ from app.modules.contacts.service import (
     duplicate_contact,
     require_contact_in_org,
 )
+from app.modules.engagement.service import refresh_companies
 from app.modules.leads.models import Lead, LeadRating, LeadSource, LeadStatus
 from app.modules.leads.schemas import LeadConvertRequest, LeadCreate, LeadSort, LeadUpdate
 from app.modules.organizations.dependencies import OrganizationContext
@@ -266,6 +267,9 @@ async def convert_lead(
     #    company) where those links are EMPTY; never overwrite an existing one.
     #    Same transaction: a failed conversion leaves no partial update.
     carried = await _carry_activities(session, ctx.organization_id, lead)
+    if carried and lead.company_id is not None:
+        # Those activities now count for the company's engagement.
+        await refresh_companies(session, ctx.organization_id, [lead.company_id])
     record_event(
         session,
         AuditEventType.LEAD_CONVERTED,

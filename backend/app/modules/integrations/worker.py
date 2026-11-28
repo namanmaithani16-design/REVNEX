@@ -31,6 +31,7 @@ from sqlalchemy import select, text, update
 
 from app.db.session import Database
 from app.db.tenancy import set_current_organization
+from app.modules.engagement.refresh import refresh_all
 from app.modules.integrations.jobs import IntegrationRuntime, create_sync_jobs, publish_jobs
 from app.modules.integrations.models import (
     ConnectionStatus,
@@ -45,6 +46,10 @@ from app.modules.integrations.sync import recover_stale_job, run_sync_job
 from app.modules.integrations.webhooks import process_webhook_event
 
 logger = logging.getLogger(__name__)
+
+# Under the integrations lock prefix, so test fixtures clean it like the others.
+ENGAGEMENT_DAILY_KEY = "revnex:integrations:lock:engagement-daily"
+ENGAGEMENT_DAILY_MS = 24 * 60 * 60 * 1000
 
 
 def default_worker_id() -> str:
@@ -144,7 +149,24 @@ class IntegrationWorker:
             f"{self.worker_id}-sweeper", min_idle_ms=self.settings.sync_lease_seconds * 1000
         ):
             await self.handle_and_ack(message)
+        counts["engagement_snapshots"] = await self._daily_engagement(now)
         return counts
+
+    async def _daily_engagement(self, now: datetime) -> int:
+        """Engagement refresh (Sprint 4C) at most once per day across ALL workers:
+        whoever sets the Redis key first runs it; the key expires after a day.
+        On failure the key is removed so the next sweep tries again."""
+        claimed = await self.queue.redis.set(
+            ENGAGEMENT_DAILY_KEY, self.worker_id, nx=True, px=ENGAGEMENT_DAILY_MS
+        )
+        if not claimed:
+            return 0
+        try:
+            return await refresh_all(self.database, now=now)
+        except Exception:
+            logger.exception("Daily engagement refresh failed")
+            await self.queue.redis.delete(ENGAGEMENT_DAILY_KEY)
+            return 0
 
     async def _publish_job(self, organization_id: uuid.UUID, job_id: uuid.UUID) -> None:
         if await self.queue.publish(WorkKind.SYNC_JOB, organization_id, job_id):

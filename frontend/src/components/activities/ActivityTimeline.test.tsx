@@ -184,6 +184,20 @@ describe('ActivityTimeline', () => {
     expect(activityService.deleteActivity).toHaveBeenCalledWith('a1')
   })
 
+  it('reports activity changes so a score can refresh', async () => {
+    const user = userEvent.setup()
+    const onChanged = vi.fn()
+    vi.mocked(activityService.listActivities).mockResolvedValue(page([activity()]))
+    vi.mocked(activityService.deleteActivity).mockResolvedValue()
+    renderWithAuth(<ActivityTimeline onChanged={onChanged} />, { auth: auth(MEMBER_PERMISSIONS) })
+    await user.click(await screen.findByRole('button', { name: 'Delete Discovery call' }))
+    expect(onChanged).not.toHaveBeenCalled()
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }))
+    await waitFor(() => {
+      expect(onChanged).toHaveBeenCalledTimes(1)
+    })
+  })
+
   it('logs an activity linked to the record being viewed', async () => {
     const user = userEvent.setup()
     vi.mocked(activityService.listActivities).mockResolvedValue(page([]))

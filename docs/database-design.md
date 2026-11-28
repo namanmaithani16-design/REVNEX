@@ -43,6 +43,7 @@
 | `contacts` | People | `UNIQUE(organization_id, email)`; composite FKs to company and owner (below) |
 | `leads` | Potential buyers | composite FKs to company, contact, owner; CHECK status/source/rating; CHECK converted ⇒ `converted_at` set |
 | `opportunities` | Potential deals (Sprint 4, migration 0007) | composite FKs to company, contact, owner (member) and integration connection; CHECK status ∈ open/won/lost, source ∈ manual/hubspot/salesforce, amount ≥ 0, probability 0–100, currency `^[A-Z]{3}$`, open ⇒ no `actual_close_date`, `source = manual` ⇔ no connection; money `NUMERIC(18,2)` + its own currency; indexes on (org, company / contact / owner / status / expected_close_date / created_at); `pipeline` label (0008). CRM deals map to rows here through `external_record_mappings` (`internal_record_type = 'opportunity'`, migration 0008) |
+| `engagement_snapshots` | Append-only history of company engagement results (Sprint 4C, migration 0010; see [engagement.md](engagement.md)) | composite FK to company **ON DELETE CASCADE** (derived data); `model_version`; CHECK status ∈ scored/insufficient_data, trigger ∈ activity_change/daily_refresh, category ∈ low/medium/high, score 0–100, score and category present exactly when `scored`; `factors`/`coverage` JSONB; index (org, company, model_version, computed_at). Runtime role: **SELECT and INSERT only** |
 | `activities` | Customer interactions: calls, meetings, emails, notes (Sprint 4B, migration 0009) | composite FKs to company, contact, lead, opportunity, owner (member) and integration connection, **no cascades** from linked records (the services clear the link on delete); CHECK type, source, direction only for call/email, duration 0–1440 only for call/meeting, `source = manual` ⇔ no connection; `occurred_at` timestamptz (may be future = scheduled); timeline indexes (org, [link,] occurred_at). Separate from `audit_events` |
 | `audit_events` | Who did what, when | indexes `(organization_id, created_at)`, `(actor_user_id, created_at)`; JSONB `metadata` |
 
@@ -100,7 +101,7 @@ Two logins, two jobs:
 
 ## 3b. Row-Level Security design
 
-**Tables with RLS (ENABLE + FORCE):** `companies`, `contacts`, `leads`, `organizations`, `organization_memberships`, `audit_events`; the nine integration tables (section 3c); `opportunities` and `activities` (Sprint 4, same four per-command policies as `companies`).
+**Tables with RLS (ENABLE + FORCE):** `companies`, `contacts`, `leads`, `organizations`, `organization_memberships`, `audit_events`; the nine integration tables (section 3c); `opportunities` and `activities` (Sprint 4, same four per-command policies as `companies`); `engagement_snapshots` (Sprint 4C: SELECT and INSERT policies only, append-only).
 
 **Tenant context** lives in two *transaction-local* settings, set by the API (`app/db/tenancy.py`) with `set_config(name, value, is_local => true)`:
 
@@ -144,13 +145,14 @@ All nine are organization-owned, have **forced RLS** with per-command policies, 
 | `integration_events` | Integration timeline | SELECT + INSERT only (append-only) |
 | `webhook_events` | Verified webhook events (SHA-256 of the event, no payload) | unique (connection, external event id): replay protection |
 
-**Cross-tenant lookups (the only three).** Some questions span organizations by nature: "which connection does HubSpot portal 12345 belong to?" and "which connection owns this Salesforce notification URL?" (webhooks), and "which jobs are due / stuck?" (the worker's sweeper). They are answered by three `SECURITY DEFINER` functions that return **identifiers only**:
+**Cross-tenant lookups (the only four).** Some questions span organizations by nature: "which connection does HubSpot portal 12345 belong to?" and "which connection owns this Salesforce notification URL?" (webhooks), and "which jobs are due / stuck?" (the worker's sweeper). They are answered by `SECURITY DEFINER` functions that return **identifiers only**:
 
 * `revnex_route_webhook(provider, external_account_id) → (connection_id, organization_id)` for active connections;
 * `revnex_integration_due_work(stale_before, now) → (kind, record_id, organization_id)` (due jobs, stale running jobs, scheduled connections, unqueued webhook events; max 500 each);
-* `revnex_route_salesforce_webhook(secret_hash) → (connection_id, organization_id, external_account_id)` for active Salesforce connections whose notification URL is enabled (migration 0006). The caller must already hold the secret; the Salesforce org id is returned so the message's `OrganizationId` can be checked.
+* `revnex_route_salesforce_webhook(secret_hash) → (connection_id, organization_id, external_account_id)` for active Salesforce connections whose notification URL is enabled (migration 0006). The caller must already hold the secret; the Salesforce org id is returned so the message's `OrganizationId` can be checked;
+* `revnex_engagement_candidates(model_version, since, now, after_organization, after_company, limit) → (organization_id, company_id)` (migration 0010): companies the daily engagement refresh must re-score (a counted activity in the window, or a latest snapshot still `scored`), keyset-paged, at most 1000 per call.
 
-Every actual read or write then happens in a session for that one organization, under RLS. All three functions have a fixed `search_path`, `EXECUTE` revoked from `PUBLIC` and granted only to `revnex_app`. The migration owner gets SELECT-only policies on the three tables they read, so they also work with a non-superuser owner.
+Every actual read or write then happens in a session for that one organization, under RLS. All four functions have a fixed `search_path`, `EXECUTE` revoked from `PUBLIC` and granted only to `revnex_app`. The migration owner gets SELECT-only policies on the tables they read, so they also work with a non-superuser owner.
 
 ## 4. Conventions
 
@@ -180,7 +182,7 @@ cd backend
 
 alembic upgrade head                                  # apply all migrations as the OWNER (MIGRATION_DATABASE_URL); safe to repeat
 python -m app.db.provision                            # give revnex_app its password from DATABASE_URL (safe to repeat)
-alembic current                                       # should print: 0009 (head)
+alembic current                                       # should print: 0010 (head)
 alembic history                                       # list all revisions
 alembic check                                         # fails if models changed without a migration
 alembic revision --autogenerate -m "add opportunities"  # generate a new migration from model changes

@@ -28,6 +28,8 @@ interface ActivityTimelineProps {
   links?: ActivityLinks
   /** Show the owner filter (organization-wide page). */
   showOwnerFilter?: boolean
+  /** Called after an activity was logged, edited or deleted (e.g. to refresh a score). */
+  onChanged?: () => void
 }
 
 /** Start / end of a local calendar day, as ISO 8601 UTC (the API needs a timezone). */
@@ -38,7 +40,7 @@ function dayEnd(day: string): string {
   return new Date(`${day}T23:59:59.999`).toISOString()
 }
 
-export function ActivityTimeline({ links, showOwnerFilter = false }: ActivityTimelineProps) {
+export function ActivityTimeline({ links, showOwnerFilter = false, onChanged }: ActivityTimelineProps) {
   const { user, can } = useAuth()
   const { notify } = useToast()
   const members = useMembers()
@@ -103,6 +105,7 @@ export function ActivityTimeline({ links, showOwnerFilter = false }: ActivityTim
       notify('Activity deleted.')
       setDeleting(null)
       reload()
+      onChanged?.()
     } catch (caught) {
       notify(getErrorMessage(caught), 'error')
       setDeleting(null)
@@ -167,6 +170,7 @@ export function ActivityTimeline({ links, showOwnerFilter = false }: ActivityTim
               notify('Activity logged.')
               setPage(1)
               reload()
+              onChanged?.()
             }}
           />
         </div>
@@ -198,6 +202,7 @@ export function ActivityTimeline({ links, showOwnerFilter = false }: ActivityTim
                       setEditing(null)
                       notify('Activity saved.')
                       reload()
+                      onChanged?.()
                     }}
                   />
                 </li>

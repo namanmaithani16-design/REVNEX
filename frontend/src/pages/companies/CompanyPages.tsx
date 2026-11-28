@@ -7,6 +7,7 @@ import { DetailList, ErrorState } from '../../components/crm/ListStates'
 import { Badge } from '../../components/ui/Badge'
 import { Button, ButtonLink } from '../../components/ui/Button'
 import { ActivityTimeline } from '../../components/activities/ActivityTimeline'
+import { EngagementPanel } from '../../components/engagement/EngagementPanel'
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog'
 import { Panel } from '../../components/ui/Panel'
 import { LoadingBlock } from '../../components/ui/Spinner'
@@ -94,6 +95,11 @@ export function CompanyDetailPage() {
   const { notify } = useToast()
   const [confirming, setConfirming] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  // Bumped after any activity change so the engagement score reloads.
+  const [activityVersion, setActivityVersion] = useState(0)
+  const onActivitiesChanged = useCallback(() => {
+    setActivityVersion((version) => version + 1)
+  }, [])
 
   const fetchCompany = useCallback((signal: AbortSignal) => getCompany(companyId, signal), [companyId])
   const fetchRelated = useCallback(
@@ -247,9 +253,12 @@ export function CompanyDetailPage() {
           {!related.data && related.error === null && <LoadingBlock />}
         </Panel>
       </div>
-      <div className="mt-6">
-        <Panel title="Activity">
-          <ActivityTimeline links={{ company_id: company.id }} />
+      <div className="mt-6 grid gap-6 lg:grid-cols-3">
+        <Panel title="Activity" className="lg:col-span-2">
+          <ActivityTimeline links={{ company_id: company.id }} onChanged={onActivitiesChanged} />
+        </Panel>
+        <Panel title="Engagement">
+          <EngagementPanel companyId={company.id} refreshKey={activityVersion} />
         </Panel>
       </div>
       <ConfirmDialog
