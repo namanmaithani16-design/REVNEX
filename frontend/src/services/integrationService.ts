@@ -11,6 +11,7 @@ import type {
   IntegrationObjectStatus,
   IntegrationObjectType,
   IntegrationProviderInfo,
+  Opportunity,
   Page,
   SyncJob,
   SyncRequestResult,
@@ -130,6 +131,15 @@ export async function listObjectStatus(id: string, signal?: AbortSignal): Promis
   const { data } = await apiClient.get<IntegrationObjectStatus[]>(
     `/integrations/${encodeURIComponent(id)}/objects`,
     requestOptions(signal),
+  )
+  return data
+}
+
+/** Opportunities this connection imported (Sprint 4A-2), most recently changed first. */
+export async function listConnectionOpportunities(id: string, signal?: AbortSignal): Promise<Page<Opportunity>> {
+  const { data } = await apiClient.get<Page<Opportunity>>(
+    '/opportunities',
+    requestOptions(signal, { integration_connection_id: id, page_size: 10, sort: '-updated_at' }),
   )
   return data
 }

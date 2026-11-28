@@ -100,9 +100,33 @@ _OBJECTS: dict[SyncObjectType, tuple[str, str, list[str]]] = {
             "dealstage",
             "pipeline",
             "closedate",
+            # Outcome (Sprint 4A-2). Internal names NOT confirmed against the
+            # docs (HubSpot's help pages show only the labels "Is Closed Won"
+            # / "Is closed lost"); HubSpot ignores requested properties that do
+            # not exist, so a wrong name cannot break the sync: the outcome is
+            # then reported as unknown.
+            "hs_is_closed_won",
+            "hs_is_closed_lost",
+            "hs_is_closed",
             "hs_lastmodifieddate",
         ],
     ),
+}
+
+# HubSpot deal property -> neutral opportunity field (presence semantics, see
+# ExternalRecord). Probability is deliberately NOT mapped: the scale of the
+# deal's "Deal probability" property is not documented (only pipeline-stage
+# metadata is documented as 0.0-1.0), so REVNEX stores NULL rather than guess.
+_DEAL_PROPERTIES = {
+    "dealname": "name",
+    "amount": "amount",
+    "deal_currency_code": "currency",  # only in multi-currency accounts (documented)
+    "dealstage": "stage",  # the stage's internal id (labels need the pipelines API)
+    "pipeline": "pipeline",
+    "closedate": "close_date",  # documented: expected OR actual close date
+    "hs_is_closed_won": "is_won",
+    "hs_is_closed_lost": "is_lost",
+    "hs_is_closed": "is_closed",
 }
 
 
@@ -157,13 +181,6 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
-def _decimal_str(value: Any) -> str | None:
-    try:
-        return str(Decimal(str(value))) if value not in (None, "") else None
-    except InvalidOperation:
-        return None
-
-
 def _industry(value: Any) -> str | None:
     # HubSpot industries are enum codes like COMPUTER_SOFTWARE.
     text_value = clean_str(value)
@@ -191,13 +208,12 @@ def _normalize(object_type: SyncObjectType, props: Mapping[str, Any]) -> dict[st
             "company_external_id": clean_str(props.get("associatedcompanyid")),
         }
     if object_type is SyncObjectType.DEAL:
+        # Only properties HubSpot actually returned: a defined-but-empty one is
+        # returned as null (= cleared), an undefined one is omitted (= unknown).
         return {
-            "name": clean_str(props.get("dealname")),
-            "amount": _decimal_str(props.get("amount")),
-            "currency": clean_str(props.get("deal_currency_code")),
-            "stage": clean_str(props.get("dealstage")),
-            "pipeline": clean_str(props.get("pipeline")),
-            "close_date": clean_str(props.get("closedate")),
+            field: clean_str(props[prop])
+            for prop, field in _DEAL_PROPERTIES.items()
+            if prop in props
         }
     raise ProviderError(ProviderErrorCode.UNSUPPORTED, f"HubSpot does not sync {object_type}")
 
@@ -205,17 +221,22 @@ def _normalize(object_type: SyncObjectType, props: Mapping[str, Any]) -> dict[st
 def _with_associations(
     object_type: SyncObjectType, fields: dict[str, Any], item: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Add the first associated company of a deal, when HubSpot returned
-    associations (list endpoint only; search results do not include them, and
-    the ingestion engine then keeps the link it already has)."""
+    """Add the first associated company and contact of a deal, when HubSpot
+    returned them (list endpoint only; search results carry no associations).
+    Absent = unknown: the ingestion engine then keeps the link it already has,
+    so an association removed in HubSpot is not propagated (documented)."""
     if object_type is not SyncObjectType.DEAL:
         return fields
     associations = item.get("associations")
     if isinstance(associations, dict):
-        companies = associations.get("companies")
-        results = companies.get("results") if isinstance(companies, dict) else None
-        if isinstance(results, list) and results and isinstance(results[0], dict):
-            fields["company_external_id"] = clean_str(results[0].get("id"))
+        for kind, field_name in (
+            ("companies", "company_external_id"),
+            ("contacts", "contact_external_id"),
+        ):
+            linked = associations.get(kind)
+            results = linked.get("results") if isinstance(linked, dict) else None
+            if isinstance(results, list) and results and isinstance(results[0], dict):
+                fields[field_name] = clean_str(results[0].get("id"))
     return fields
 
 
@@ -248,8 +269,8 @@ class HubSpotProvider(IntegrationProvider):
             ObjectDescription(
                 SyncObjectType.DEAL,
                 "Deals",
-                "staged",
-                "Kept as external records until REVNEX has an Opportunity model",
+                "opportunity",
+                "Imported as REVNEX opportunities (Sprint 4A-2)",
             ),
         ]
 
@@ -390,8 +411,8 @@ class HubSpotProvider(IntegrationProvider):
                 "archived": "false",
             }
             if object_type is SyncObjectType.DEAL:
-                # A deal's company is an *association*, not a property.
-                params["associations"] = "companies"
+                # A deal's company / contact are *associations*, not properties.
+                params["associations"] = "companies,contacts"
             if page_token:
                 params["after"] = page_token
             response = await self._send(

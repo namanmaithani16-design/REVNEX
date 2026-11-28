@@ -43,6 +43,7 @@ class _OpportunityFields(BaseModel):
     contact_id: uuid.UUID | None = None
     owner_user_id: uuid.UUID | None = None
     stage: Text100 = None
+    pipeline: Text100 = None
     amount: Amount | None = None
     currency: Currency | None = None
     probability: Probability | None = None
@@ -107,6 +108,7 @@ class OpportunityRead(ReadModel):
     contact_id: uuid.UUID | None
     owner_user_id: uuid.UUID | None
     stage: str | None
+    pipeline: str | None
     status: OpportunityStatus
     amount: Decimal | None
     currency: str | None

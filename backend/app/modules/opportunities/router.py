@@ -61,6 +61,9 @@ async def list_opportunities(
     company_id: uuid.UUID | None = None,
     contact_id: uuid.UUID | None = None,
     owner_user_id: uuid.UUID | None = None,
+    integration_connection_id: Annotated[
+        uuid.UUID | None, Query(description="Opportunities imported by this CRM connection")
+    ] = None,
     sort: OpportunitySort = "-created_at",
 ) -> Page[OpportunityRead]:
     items, total = await service.list_opportunities(
@@ -73,6 +76,7 @@ async def list_opportunities(
         company_id=company_id,
         contact_id=contact_id,
         owner_user_id=owner_user_id,
+        integration_connection_id=integration_connection_id,
         sort=sort,
     )
     return Page(

@@ -51,6 +51,9 @@ class FakeHubSpot:
     calls: list[tuple[str, str]] = field(default_factory=list)
     failures: list[tuple[str, Failure]] = field(default_factory=list)  # (path prefix, failure)
     token_requests: list[dict[str, str]] = field(default_factory=list)
+    # Properties this portal does not define. HubSpot (documented) omits a
+    # requested-but-undefined property and returns a defined-but-empty one as null.
+    undefined_properties: set[str] = field(default_factory=set)
 
     # --- data helpers --------------------------------------------------------------
     def put(self, kind: str, record_id: str, modified: datetime, **props: Any) -> None:
@@ -142,8 +145,11 @@ class FakeHubSpot:
                 limit = int(params.get("limit", "10"))
                 start = int(params.get("after", "0"))
                 ids = sorted(records)
-                wants = params.get("associations") == "companies"
-                return self._page(ids, records, start, limit, modified_key, wants)
+                wants = set(filter(None, params.get("associations", "").split(",")))
+                requested = [p for p in params.get("properties", "").split(",") if p]
+                return self._page(
+                    ids, records, start, limit, modified_key, wants, requested or None
+                )
             if request.method == "POST" and len(parts) == 5 and parts[4] == "search":
                 body = json.loads(request.content)
                 if "after" in body and not isinstance(body["after"], int):
@@ -161,7 +167,13 @@ class FakeHubSpot:
                 ]
                 matching.sort(key=lambda rid: (records[rid][modified_key], rid))
                 return self._page(
-                    matching, records, int(body.get("after", 0)), int(body["limit"]), modified_key
+                    matching,
+                    records,
+                    int(body.get("after", 0)),
+                    int(body["limit"]),
+                    modified_key,
+                    set(),  # search results carry no associations (documented)
+                    body.get("properties"),
                 )
         return httpx.Response(404, json={"status": "error", "category": "OBJECT_NOT_FOUND"})
 
@@ -172,23 +184,35 @@ class FakeHubSpot:
         start: int,
         limit: int,
         modified_key: str,
-        associations: bool = False,
+        associations: set[str] | None = None,
+        requested: list[str] | None = None,
     ) -> httpx.Response:
         chunk = ids[start : start + limit]
 
         def item(rid: str) -> dict[str, Any]:
-            props = {k: v for k, v in records[rid].items() if not k.startswith("_")}
+            stored = {k: v for k, v in records[rid].items() if not k.startswith("_")}
+            if requested is None:
+                props = stored
+            else:
+                props = {
+                    name: stored.get(name)
+                    for name in requested
+                    if name not in self.undefined_properties
+                }
             entry: dict[str, Any] = {
                 "id": rid,
                 "properties": props,
-                "updatedAt": props[modified_key],
+                "updatedAt": stored[modified_key],
             }
-            if associations and "_company" in records[rid]:
-                entry["associations"] = {
-                    "companies": {
-                        "results": [{"id": records[rid]["_company"], "type": "deal_to_company"}]
-                    }
-                }
+            links: dict[str, Any] = {}
+            for kind, key, label in (
+                ("companies", "_company", "deal_to_company"),
+                ("contacts", "_contact", "deal_to_contact"),
+            ):
+                if associations and kind in associations and key in records[rid]:
+                    links[kind] = {"results": [{"id": records[rid][key], "type": label}]}
+            if links:
+                entry["associations"] = links
             return entry
 
         body: dict[str, Any] = {"results": [item(rid) for rid in chunk]}
@@ -215,6 +239,10 @@ class FakeSalesforce:
     queries: list[str] = field(default_factory=list)
     cursors: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     failures: list[tuple[str, Failure]] = field(default_factory=list)
+    # Multi-currency orgs have Opportunity.CurrencyIsoCode; querying it in any
+    # other org fails the whole SOQL query (INVALID_FIELD).
+    multi_currency: bool = False
+    describe_calls: int = 0
 
     def fail(self, path_prefix: str, status: int, body: Any, *, times: int = 1) -> None:
         self.failures.append((path_prefix, Failure(status, body, {}, times)))
@@ -264,16 +292,31 @@ class FakeSalesforce:
         auth = request.headers.get("authorization", "")
         if auth[7:] not in self.access_tokens:
             return httpx.Response(401, json=[{"errorCode": "INVALID_SESSION_ID", "message": "x"}])
+        if path == f"/services/data/{SF_VERSION}/sobjects/Opportunity/describe":
+            self.describe_calls += 1
+            names = ["Id", "Name", "Amount", "StageName", "CloseDate", "Probability"]
+            names += ["IsClosed", "IsWon", "AccountId", "SystemModstamp"]
+            if self.multi_currency:
+                names.append("CurrencyIsoCode")
+            return httpx.Response(
+                200, json={"name": "Opportunity", "fields": [{"name": n} for n in names]}
+            )
         if path == f"/services/data/{SF_VERSION}/query":
             soql = dict(request.url.params)["q"]
             self.queries.append(soql)
+            if "CurrencyIsoCode" in soql and not self.multi_currency:
+                return httpx.Response(
+                    400, json=[{"errorCode": "INVALID_FIELD", "message": "No such column"}]
+                )
             if "FROM Organization" in soql:
                 return httpx.Response(
                     200,
                     json={"done": True, "records": [{"Id": self.org_id, "Name": self.org_name}]},
                 )
             sobject = soql.split(" FROM ")[1].split(" ")[0]
-            rows = list(self.rows[sobject])
+            selected = [f.strip() for f in soql[len("SELECT ") :].split(" FROM ")[0].split(",")]
+            # Salesforce returns exactly the selected fields (null when empty).
+            rows = [{f: row.get(f) for f in selected} | _hidden(row) for row in self.rows[sobject]]
             if sobject == "Lead":
                 rows = [r for r in rows if not r.get("IsConverted")]
             if "SystemModstamp >= " in soql:
@@ -354,6 +397,11 @@ def salesforce_outbound_message(
         + "".join(items)
         + "</notifications></soapenv:Body></soapenv:Envelope>"
     ).encode("utf-8")
+
+
+def _hidden(row: dict[str, Any]) -> dict[str, Any]:
+    # Fields the fake filters on but a real response would not include.
+    return {k: row[k] for k in ("IsConverted",) if k in row}
 
 
 def _parse(value: str) -> datetime:

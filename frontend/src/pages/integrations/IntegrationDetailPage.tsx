@@ -23,13 +23,13 @@ import {
   SYNC_INTERVALS,
   SYNC_STATUS,
 } from '../../lib/integrationLabels'
-import { formatDateTime } from '../../lib/labels'
+import { formatDateTime, formatMoney } from '../../lib/labels'
 import { getErrorMessage } from '../../services/apiClient'
 import {
   cancelSyncJob,
   disconnect,
   getConnection,
-  listExternalRecords,
+  listConnectionOpportunities,
   listIntegrationEvents,
   listObjectStatus,
   listSyncJobs,
@@ -37,16 +37,11 @@ import {
   testConnection,
   updateConnection,
 } from '../../services/integrationService'
-import type { ExternalRecordItem, IntegrationConnection, Page, SyncJob, SyncType } from '../../types/api'
+import type { IntegrationConnection, Opportunity, Page, SyncJob, SyncType } from '../../types/api'
 import { ChangeNotificationsPanel } from './ChangeNotificationsPanel'
 import { ProviderTile } from './IntegrationsPage'
 
 const POLL_MS = 3000
-
-/** Staged record values are JSON: show strings and numbers, nothing else. */
-function scalar(value: unknown): string {
-  return typeof value === 'string' || typeof value === 'number' ? String(value) : ''
-}
 
 function SyncHistory({
   connectionId,
@@ -155,21 +150,35 @@ function SyncHistory({
   )
 }
 
-function StagedDeals({ query }: { query: ApiQuery<Page<ExternalRecordItem>> }) {
+const OUTCOME_LABEL: Record<Opportunity['status'], string> = { open: 'Open', won: 'Won', lost: 'Lost' }
+
+/** An amount is only formatted as money when its currency is known; otherwise
+ * it is shown as-is with "currency unknown" (never assumed). */
+function opportunityAmount(opportunity: Opportunity): string {
+  if (opportunity.amount === null) return ''
+  return opportunity.currency
+    ? formatMoney(opportunity.amount, opportunity.currency)
+    : `${opportunity.amount} (currency unknown)`
+}
+
+function ConnectionOpportunities({ query }: { query: ApiQuery<Page<Opportunity>> }) {
   const { data, error } = query
   if (error !== null) return <ErrorState error={error} />
   if (!data) return <LoadingBlock />
   if (data.total === 0) return <p className="text-sm text-slate-500">No deals imported yet.</p>
   return (
     <ul className="divide-y divide-navy-700/60 text-sm">
-      {data.items.map((deal) => (
-        <li key={deal.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-          <span className="text-slate-200">{deal.name ?? deal.external_record_id}</span>
+      {data.items.map((opportunity) => (
+        <li key={opportunity.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+          <span className="text-slate-200">{opportunity.name}</span>
           <span className="text-xs text-slate-400">
             {[
-              scalar(deal.data.stage),
-              `${scalar(deal.data.currency)} ${scalar(deal.data.amount)}`.trim(),
-              scalar(deal.data.close_date),
+              OUTCOME_LABEL[opportunity.status],
+              opportunity.stage,
+              opportunityAmount(opportunity),
+              opportunity.status === 'open'
+                ? opportunity.expected_close_date
+                : opportunity.actual_close_date,
             ]
               .filter(Boolean)
               .join(' · ')}
@@ -206,7 +215,7 @@ export function IntegrationDetailPage() {
     useCallback((signal: AbortSignal) => listSyncJobs(connectionId, page, signal), [connectionId, page]),
   )
   const dealsQuery = useApiQuery(
-    useCallback((signal: AbortSignal) => listExternalRecords(connectionId, 'deal', signal), [connectionId]),
+    useCallback((signal: AbortSignal) => listConnectionOpportunities(connectionId, signal), [connectionId]),
   )
   const connection = connectionQuery.data
   const { reload: reloadConnection } = connectionQuery
@@ -406,7 +415,7 @@ export function IntegrationDetailPage() {
                   {objectsQuery.data.map((object) => (
                     <tr key={object.object_type} className="border-t border-navy-700/60">
                       <Td>{object.external_name}</Td>
-                      <Td>{object.maps_to === 'staged' ? 'External records (no REVNEX model yet)' : OBJECT_LABEL[object.object_type]}</Td>
+                      <Td>{object.maps_to === 'opportunity' ? 'Opportunities' : OBJECT_LABEL[object.object_type]}</Td>
                       <Td>{object.records_linked}</Td>
                       <Td>{formatDateTime(object.last_successful_sync_at)}</Td>
                     </tr>
@@ -441,8 +450,8 @@ export function IntegrationDetailPage() {
       </section>
 
       <div className="mt-8 grid gap-6 lg:grid-cols-2">
-        <Panel title="Deals / opportunities (external records)">
-          <StagedDeals query={dealsQuery} />
+        <Panel title="Opportunities from this connection">
+          <ConnectionOpportunities query={dealsQuery} />
         </Panel>
         <Panel title="Activity">
           {eventsQuery.error !== null && <ErrorState error={eventsQuery.error} />}

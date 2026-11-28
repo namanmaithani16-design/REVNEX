@@ -26,7 +26,7 @@ vi.mock('../../services/integrationService', async (importOriginal) => {
     listSyncJobs: vi.fn(),
     listObjectStatus: vi.fn(),
     listIntegrationEvents: vi.fn(),
-    listExternalRecords: vi.fn(),
+    listConnectionOpportunities: vi.fn(),
     disconnect: vi.fn(),
     testConnection: vi.fn(),
     cancelSyncJob: vi.fn(),
@@ -276,7 +276,7 @@ describe('IntegrationDetailPage', () => {
         created_at: '2026-11-28T10:00:05Z', metadata: {} }],
       total: 1, page: 1, page_size: 15,
     })
-    vi.mocked(service.listExternalRecords).mockResolvedValue({ items: [], total: 0, page: 1, page_size: 10 })
+    vi.mocked(service.listConnectionOpportunities).mockResolvedValue({ items: [], total: 0, page: 1, page_size: 10 })
     vi.mocked(service.listSyncJobs).mockResolvedValue({
       items: [job(), job({ id: 'job-2-failed', status: 'failed', conflicts: 0, error_code: 'auth_revoked',
         error_summary: 'HubSpot rejected the authorization' })],
@@ -334,6 +334,29 @@ describe('IntegrationDetailPage', () => {
     renderDetail()
     expect(await screen.findByText(/no longer accepts REVNEX's access/)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /sync changes/i })).not.toBeInTheDocument()
+  })
+
+  it('lists the opportunities this connection imported, never guessing a currency', async () => {
+    const base = {
+      organization_id: 'org-1', company_id: null, contact_id: null, owner_user_id: null,
+      pipeline: 'default', probability: null, expected_close_date: '2027-03-31',
+      actual_close_date: null, description: null, source: 'hubspot' as const,
+      integration_connection_id: 'conn-1', created_by_user_id: null,
+      created_at: '2026-11-28T10:00:00Z', updated_at: '2026-11-28T10:00:00Z',
+    }
+    vi.mocked(service.listConnectionOpportunities).mockResolvedValue({
+      items: [
+        { ...base, id: 'o1', name: 'Acme renewal', stage: 'contractsent', status: 'open', amount: '12000.50', currency: 'USD' },
+        { ...base, id: 'o2', name: 'Mystery deal', stage: null, status: 'won', amount: '999.99', currency: null,
+          actual_close_date: '2026-10-01' },
+      ],
+      total: 2, page: 1, page_size: 10,
+    })
+    renderDetail()
+    expect(await screen.findByText('Acme renewal')).toBeInTheDocument()
+    expect(service.listConnectionOpportunities).toHaveBeenCalledWith('conn-1', expect.anything())
+    expect(screen.getByText(/Open · contractsent · \$12,001 · 2027-03-31/)).toBeInTheDocument()
+    expect(screen.getByText('Won · 999.99 (currency unknown) · 2026-10-01')).toBeInTheDocument()
   })
 
   it('has no change-notification panel for app-level webhooks (HubSpot)', async () => {

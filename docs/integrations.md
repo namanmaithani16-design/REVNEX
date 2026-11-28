@@ -31,7 +31,7 @@ REVNEX imports CRM data from **HubSpot** and **Salesforce** into its own compani
              (OAuth, paging, rate limits, errors)               (validate, dedupe, merge)
                                                             ▼
                          companies / contacts / leads + external_record_mappings
-                         external_objects (deals / opportunities, staged)
+                         opportunities (deals, Sprint 4A-2) + their mappings
                          sync_jobs counters, sync_cursors, integration_events
 ```
 
@@ -85,7 +85,7 @@ REVNEX imports CRM data from **HubSpot** and **Salesforce** into its own compani
 | HubSpot company / Salesforce Account | Company | name, domain (from `domain` or website), website, industry, employee count, country (only if a 2-letter ISO code), description |
 | HubSpot contact / Salesforce Contact | Contact | first/last name, email, phone, job title, company link (HubSpot `associatedcompanyid`, Salesforce `AccountId`) |
 | Salesforce Lead (unconverted only) | Lead | names, email, phone, title, company name; created with source `import`, status `new` |
-| HubSpot deal / Salesforce Opportunity | **External record** (staged) | name, amount, currency, stage, pipeline, close date, probability, won/closed, linked company. Never turned into a lead; becomes an Opportunity when that module exists |
+| HubSpot deal / Salesforce Opportunity | **Opportunity** (Sprint 4A-2; section 3a) | name, amount + currency, stage, pipeline, outcome (open/won/lost), close dates, probability (Salesforce only), linked company (and contact for HubSpot). Never turned into a lead. Legacy Sprint 3 staged copies stay in `external_objects` |
 
 **Rules**
 1. **Identity:** each external record maps to exactly one REVNEX record (`external_record_mappings`, unique per connection + object type + external id). Re-running a sync never duplicates.
@@ -99,12 +99,56 @@ REVNEX imports CRM data from **HubSpot** and **Salesforce** into its own compani
 
 Known data gaps (by design, not guessed): HubSpot contacts without first **and** last name are skipped (REVNEX requires both); free-text countries ("United States") are left empty; Salesforce Lead *status* values are org-specific picklists and are not mapped.
 
+### 3a. CRM deals → opportunities (Sprint 4A-2)
+
+Every HubSpot deal and Salesforce Opportunity becomes one **CRM-sourced REVNEX opportunity** (`source = hubspot|salesforce`, `integration_connection_id` set). Its identity is the existing mapping row in `external_record_mappings` (organization, connection, provider, object type `deal`, external id → opportunity id), unique per organization + connection + external id. The opportunity and its mapping are written in the **same SAVEPOINT**, so one never exists without the other; a concurrent duplicate insert fails that record only and is retried (cursor hold, section 4).
+
+**Field mapping**
+
+| REVNEX | HubSpot deal property | Salesforce Opportunity field |
+|---|---|---|
+| `name` | `dealname` | `Name` |
+| `amount` (exact Decimal) | `amount` | `Amount` (JSON parsed with `Decimal`, never float) |
+| `currency` | `deal_currency_code` (only in multi-currency accounts) | `CurrencyIsoCode` (queried only if a describe call shows the org has it) |
+| `stage` (label) | `dealstage` (the stage's internal id) | `StageName` |
+| `pipeline` (label) | `pipeline` | – |
+| `status` (outcome) | `hs_is_closed_won`, `hs_is_closed_lost`, `hs_is_closed` | `IsWon`, `IsClosed` |
+| `expected_close_date` / `actual_close_date` | `closedate` | `CloseDate` |
+| `probability` | **not mapped** (scale undocumented) → `NULL`, reported `probability_unknown` | `Probability` (0–100) |
+| `company_id` | first associated company (full syncs only) | `AccountId` |
+| `contact_id` | first associated contact (full syncs only) | **not mapped** (no verified field; deferred) |
+| `owner_user_id` | **never mapped** (`NULL`) | **never mapped** (`NULL`) |
+
+**Outcome (status).** Only the CRM's outcome flags decide it, never a stage name: won if *closed-won* is true; lost if *closed-lost* is true, or closed and not won; open if not closed (or neither won nor lost). If the flags are missing or do not decide it, the deal stays **open** and the job reports `outcome_unknown`. *The HubSpot internal names `hs_is_closed_won` / `hs_is_closed_lost` / `hs_is_closed` are NOT confirmed against the docs* (HubSpot's help pages show only the labels "Is Closed Won" / "Is closed lost"); HubSpot ignores requested properties that do not exist, so a wrong name cannot break the sync, it only produces `outcome_unknown`.
+
+**Close dates.** Both CRMs have ONE close date (HubSpot: "the day the deal is expected to close, or was closed"). REVNEX applies its own rule: while the deal is open it is the `expected_close_date`; once closed it becomes the `actual_close_date` and the last expected date is kept. REVNEX never invents a second date.
+
+**Currency.** Never assumed (no USD/INR default) and never converted. An amount without a currency (single-currency HubSpot portals, Salesforce orgs without `CurrencyIsoCode`) is **kept** with `currency = NULL` and reported `currency_unknown`; such amounts must be excluded from every revenue total (no revenue aggregation exists yet; Sprint 4D must apply this rule). Invalid currency codes are dropped (`dropped_invalid:currency`); amounts with more than 2 decimals, negative or too large are dropped (`dropped_invalid:amount`), the rest of the deal is still imported.
+
+**Owner.** CRM users are not REVNEX users: `owner_user_id` stays `NULL`. REVNEX never guesses an identity by email or external id.
+
+**Conflict rules for opportunities** (extends the three-way merge of section 3):
+
+1. Only opportunities created by **this connection's** sync are ever updated, reached through their mapping. Manual opportunities are never linked, matched (not even by an identical name) or modified.
+2. **Field groups:** `status` + `actual_close_date`, and `amount` + `currency`, are merged as groups. If a user edited either field of a group in REVNEX, the whole group keeps the user's values (one conflict counted), so REVNEX never ends up with e.g. a CRM amount in the user's currency.
+3. **Missing vs cleared:** a field the CRM did not return (property not defined in that account, or not returned by that endpoint, e.g. associations in HubSpot search results) is left alone; a field returned empty is cleared (unless edited in REVNEX).
+4. **Out of order:** an update whose CRM modification time is older than the one already applied is ignored (`stale_update`). Records without a timestamp are applied.
+5. **Deleted in REVNEX:** not re-created (`deleted_in_revnex`).
+6. **Associations** are resolved only through this connection's company/contact mappings and only to records that still exist in the organization; nothing is created as a side effect. Unresolved links stay as they are (`association_pending:*`) and are filled by a later sync once the company/contact is imported. Within one sync request companies and contacts are synced before deals.
+
+**Legacy staged deals.** Deals staged in `external_objects` by Sprint 3 are **kept**. The first deal sync of such a connection runs as one full read, so they are rebuilt as opportunities from fresh CRM data (not from the incomplete staged copy); a marker on the connection (`staged_deals_rebuilt_at`) makes this happen once, and the activity log records `sync.staged_deals_rebuilt`. Counters count a rebuilt deal once.
+
+**Not propagated (by design, documented):** deals archived or deleted in the CRM (listed with `archived=false` only), associations removed in HubSpot, and CRM owner changes.
+
+**Audit.** No audit event per imported record (the audit log is the security/admin log). Each sync job keeps its counters (created / updated / unchanged / skipped / failed / conflicts) and a sanitized summary (reason codes + external ids, never values), and writes `sync.completed` to `integration_events`.
+
 ---
 
 ## 4. Background sync
 
 * **Start the worker:** `cd backend; python -m app.worker` (Docker: the `worker` service). It needs `REDIS_URL` and uses the restricted `revnex_app` role.
 * **Sync types:** *Full* (list everything) or *Incremental* (records modified at/after the stored cursor; the boundary record is re-read harmlessly). Full syncs set the cursor too.
+* **Cursor safety (Sprint 4A-2):** a record that fails for a *retryable* reason (a database conflict, e.g. a concurrent insert) holds the cursor at its modification time, so the next incremental sync reads it again (a failure without a timestamp keeps the cursor where it was). Permanently invalid records (bad data) are reported and do **not** hold the cursor, so they cannot block synchronization forever.
 * **Cursor overlap:** the cursor never moves past "job start − 5 minutes", so a record edited in the CRM *while* a sync was paging is read again by the next incremental sync (re-reading is idempotent; missing an edit is not).
 * **Triggers:** manual (UI/API), scheduled (`sync_interval_minutes`: hourly/6-hourly/daily, created by the sweeper), webhook (HubSpot webhook or Salesforce Outbound Message → coalesced incremental sync of that object type).
 * **Duplicate protection:** one pending/running job per connection + object type (database index).

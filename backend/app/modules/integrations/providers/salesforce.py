@@ -20,6 +20,7 @@ Salesforce hosts, so a tampered token response cannot redirect our requests
 (and the access token) to another server.
 """
 
+import json
 from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -160,13 +161,6 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
-def _decimal_str(value: Any) -> str | None:
-    try:
-        return str(Decimal(str(value))) if value not in (None, "") else None
-    except InvalidOperation:
-        return None
-
-
 def _normalize(object_type: SyncObjectType, row: Mapping[str, Any]) -> dict[str, Any]:
     if object_type is SyncObjectType.COMPANY:
         return {
@@ -198,17 +192,30 @@ def _normalize(object_type: SyncObjectType, row: Mapping[str, Any]) -> dict[str,
             "source_detail": clean_str(row.get("LeadSource")),
         }
     if object_type is SyncObjectType.DEAL:
-        return {
-            "name": clean_str(row.get("Name")),
-            "amount": _decimal_str(row.get("Amount")),
-            "stage": clean_str(row.get("StageName")),
-            "close_date": clean_str(row.get("CloseDate")),
-            "probability": _decimal_str(row.get("Probability")),
-            "is_closed": bool(row.get("IsClosed")) if row.get("IsClosed") is not None else None,
-            "is_won": bool(row.get("IsWon")) if row.get("IsWon") is not None else None,
-            "company_external_id": clean_str(row.get("AccountId")),
-        }
+        # Presence semantics (see ExternalRecord): only fields Salesforce
+        # returned; queried-but-empty fields come back as null (= cleared).
+        # Raw values: Amount / Probability are Decimals (exact JSON parsing).
+        return {field: row[name] for name, field in _OPPORTUNITY_FIELDS.items() if name in row}
     raise ProviderError(ProviderErrorCode.UNSUPPORTED, f"Salesforce does not sync {object_type}")
+
+
+# Salesforce Opportunity field -> neutral opportunity field. Probability is
+# Salesforce's 0-100 percentage. IsWon / IsClosed decide the outcome; the
+# stage name is kept only as a label. CurrencyIsoCode exists only in
+# multi-currency orgs and is queried only when the describe call lists it.
+# OwnerId is not mapped (CRM users are not REVNEX users); the contact is not
+# mapped (no verified association field; deferred).
+_OPPORTUNITY_FIELDS = {
+    "Name": "name",
+    "Amount": "amount",
+    "CurrencyIsoCode": "currency",
+    "StageName": "stage",
+    "CloseDate": "close_date",
+    "Probability": "probability",
+    "IsWon": "is_won",
+    "IsClosed": "is_closed",
+    "AccountId": "company_external_id",
+}
 
 
 def _soql_datetime(value: datetime) -> str:
@@ -247,8 +254,8 @@ class SalesforceProvider(IntegrationProvider):
             ObjectDescription(
                 SyncObjectType.DEAL,
                 "Opportunities",
-                "staged",
-                "Kept as external records until REVNEX has an Opportunity model",
+                "opportunity",
+                "Imported as REVNEX opportunities (Sprint 4A-2)",
             ),
         ]
 
@@ -360,7 +367,36 @@ class SalesforceProvider(IntegrationProvider):
             headers={"Authorization": f"Bearer {access.access_token}"},
             **kwargs,
         )
-        return self._json(response, "Salesforce")
+        try:
+            # parse_float=Decimal: amounts stay exact (no binary floating point).
+            data = json.loads(response.content, parse_float=Decimal)
+        except ValueError as exc:
+            raise ProviderError(
+                ProviderErrorCode.INVALID_RESPONSE, "Salesforce returned invalid JSON"
+            ) from exc
+        if not isinstance(data, dict):
+            raise ProviderError(
+                ProviderErrorCode.INVALID_RESPONSE, "Salesforce returned an unexpected shape"
+            )
+        return data
+
+    async def _opportunity_has_currency(self, access: ConnectionAccess, base: str) -> bool:
+        """Multi-currency orgs have Opportunity.CurrencyIsoCode; others do not,
+        and querying a missing field fails the whole SOQL query. One describe
+        call per sync job decides. A describe that fails for a non-auth reason
+        means "no currency field" (amounts are then kept, currency unknown)."""
+        try:
+            data = await self._query(
+                access, f"{base}/services/data/{self.api_version}/sobjects/Opportunity/describe"
+            )
+        except ProviderError as exc:
+            if exc.code in (ProviderErrorCode.BAD_REQUEST, ProviderErrorCode.NOT_FOUND):
+                return False
+            raise
+        fields = data.get("fields")
+        return isinstance(fields, list) and any(
+            isinstance(f, dict) and f.get("name") == "CurrencyIsoCode" for f in fields
+        )
 
     async def fetch_account(self, access: ConnectionAccess) -> AccountInfo:
         base = self._instance(access)
@@ -386,8 +422,14 @@ class SalesforceProvider(IntegrationProvider):
             metadata={"instance_url": base, "api_version": self.api_version},
         )
 
-    def build_soql(self, object_type: SyncObjectType, since: datetime | None) -> str:
-        sobject, fields, condition = _OBJECTS[object_type]
+    def build_soql(
+        self,
+        object_type: SyncObjectType,
+        since: datetime | None,
+        extra_fields: tuple[str, ...] = (),
+    ) -> str:
+        sobject, base_fields, condition = _OBJECTS[object_type]
+        fields = [*base_fields, *extra_fields]
         conditions = [c for c in (condition,) if c]
         if since is not None:
             # >= (not >): re-reading a boundary record is harmless (idempotent),
@@ -422,10 +464,15 @@ class SalesforceProvider(IntegrationProvider):
                 )
             data = await self._query(access, f"{base}{page_token}")
         else:
+            extra: tuple[str, ...] = ()
+            if object_type is SyncObjectType.DEAL and await self._opportunity_has_currency(
+                access, base
+            ):
+                extra = ("CurrencyIsoCode",)
             data = await self._query(
                 access,
                 f"{base}/services/data/{self.api_version}/query",
-                params={"q": self.build_soql(object_type, since)},
+                params={"q": self.build_soql(object_type, since, extra)},
             )
         rows = data.get("records")
         if not isinstance(rows, list):

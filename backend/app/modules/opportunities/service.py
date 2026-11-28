@@ -116,6 +116,7 @@ async def list_opportunities(
     company_id: uuid.UUID | None,
     contact_id: uuid.UUID | None,
     owner_user_id: uuid.UUID | None,
+    integration_connection_id: uuid.UUID | None = None,
     sort: OpportunitySort,
 ) -> tuple[Sequence[Opportunity], int]:
     repo = OpportunityRepository(session, ctx.organization_id)
@@ -132,6 +133,8 @@ async def list_opportunities(
         query = query.where(Opportunity.contact_id == contact_id)
     if owner_user_id is not None:
         query = query.where(Opportunity.owner_user_id == owner_user_id)
+    if integration_connection_id is not None:
+        query = query.where(Opportunity.integration_connection_id == integration_connection_id)
     query = apply_sort(
         query,
         sort,

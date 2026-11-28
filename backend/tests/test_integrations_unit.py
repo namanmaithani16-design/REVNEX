@@ -4,7 +4,8 @@ import base64
 import hashlib
 import json
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -21,6 +22,7 @@ from app.modules.integrations.crypto import (
     generate_key,
     parse_keys,
 )
+from app.modules.integrations.ingestion import _date, _decimal, _outcome
 from app.modules.integrations.jobs import backoff_seconds
 from app.modules.integrations.models import SyncObjectType
 from app.modules.integrations.providers.base import (
@@ -691,3 +693,115 @@ def test_request_log_paths_never_contain_endpoint_secrets() -> None:
     )
     assert loggable_path("/api/v1/webhooks/hubspot") == "/api/v1/webhooks/hubspot"
     assert loggable_path("/api/v1/companies") == "/api/v1/companies"
+
+
+# --- Sprint 4A-2: CRM deals -> opportunities (mocked providers, synthetic data) -----------
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ({"is_won": "true", "is_closed": "true"}, "won"),
+        ({"is_won": True}, "won"),
+        ({"is_lost": "true"}, "lost"),
+        ({"is_closed": True, "is_won": False}, "lost"),
+        ({"is_closed": "false"}, "open"),
+        ({"is_won": "false", "is_lost": "false"}, "open"),
+        ({"is_closed": True}, None),  # closed, but won or lost? unknown
+        ({"is_won": "false"}, None),  # not won... could still be lost
+        ({"is_won": "maybe"}, None),
+        ({}, None),
+        ({"stage": "closedwon"}, None),  # stage names never decide the outcome
+    ],
+)
+def test_outcome_comes_only_from_outcome_flags(flags: dict[str, object], expected: str) -> None:
+    assert _outcome(flags) == expected
+
+
+def test_amounts_are_parsed_exactly_and_floats_are_refused() -> None:
+    assert _decimal("1234567.89") == Decimal("1234567.89")
+    assert _decimal(Decimal("0.10")) == Decimal("0.10")
+    assert _decimal(5000) == Decimal("5000")
+    assert _decimal(None) is None and _decimal("  ") is None
+    for bad in ("abc", "NaN", "Infinity", 0.1, True):
+        with pytest.raises(ValueError):
+            _decimal(bad)
+
+
+def test_close_dates_accept_iso_dates_datetimes_and_epoch_millis() -> None:
+    assert _date("2027-03-31") == date(2027, 3, 31)
+    assert _date("2027-03-31T23:30:00Z") == date(2027, 3, 31)
+    assert _date("2027-03-31T23:30:00-05:00") == date(2027, 4, 1)  # normalized to UTC
+    new_year = int(datetime(2027, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    assert _date(str(new_year)) == date(2027, 1, 1)
+    assert _date(None) is None
+    with pytest.raises(ValueError):
+        _date("31/03/2027")
+
+
+async def test_hubspot_deal_fields_distinguish_missing_from_cleared(
+    crm: FakeCRM, http: httpx.AsyncClient
+) -> None:
+    crm.hubspot.access_tokens.add("tok")
+    crm.hubspot.undefined_properties = {"deal_currency_code", "hs_is_closed"}  # this portal
+    crm.hubspot.put(
+        "deals",
+        "d1",
+        datetime.now(UTC),
+        dealname="Big deal",
+        amount="10",
+        dealstage=None,
+        hs_is_closed_won="false",
+        _company="c9",
+        _contact="p9",
+    )
+    provider = HubSpotProvider(http, integration_settings())
+    page = await provider.fetch_page(
+        ConnectionAccess("tok", {}),
+        SyncObjectType.DEAL,
+        since=None,
+        page_token=None,
+        page_size=10,
+    )
+    fields = page.records[0].fields
+    assert "currency" not in fields and "is_closed" not in fields  # undefined -> unknown
+    assert fields["stage"] is None  # defined but empty -> explicitly cleared
+    assert fields["name"] == "Big deal" and fields["amount"] == "10"
+    assert fields["is_won"] == "false"
+    assert fields["company_external_id"] == "c9" and fields["contact_external_id"] == "p9"
+    assert "probability" not in fields  # scale undocumented: never mapped
+    assert ("GET", "/crm/v3/objects/deals") in crm.hubspot.calls
+
+
+async def test_salesforce_opportunity_amounts_are_decimals_and_currency_is_detected(
+    crm: FakeCRM, http: httpx.AsyncClient
+) -> None:
+    crm.salesforce.access_tokens.add("tok")
+    crm.salesforce.rows["Opportunity"] = [
+        {
+            "Id": "006A",
+            "Name": "X",
+            "Amount": 1234567.89,
+            "Probability": 33.3,
+            "IsWon": False,
+            "IsClosed": False,
+            "SystemModstamp": sf_stamp(datetime.now(UTC)),
+        },
+    ]
+    provider = SalesforceProvider(http, integration_settings())
+    access = ConnectionAccess("tok", {"instance_url": SF_INSTANCE})
+    single = await provider.fetch_page(
+        access, SyncObjectType.DEAL, since=None, page_token=None, page_size=10
+    )
+    fields = single.records[0].fields
+    assert fields["amount"] == Decimal("1234567.89") and isinstance(fields["amount"], Decimal)
+    assert fields["probability"] == Decimal("33.3")
+    assert "currency" not in fields  # single-currency org: the field is not even queried
+    assert "contact_external_id" not in fields  # contact association deferred
+    crm.salesforce.multi_currency = True
+    crm.salesforce.rows["Opportunity"][0]["CurrencyIsoCode"] = "EUR"
+    multi = await provider.fetch_page(
+        access, SyncObjectType.DEAL, since=None, page_token=None, page_size=10
+    )
+    assert multi.records[0].fields["currency"] == "EUR"
+    assert crm.salesforce.describe_calls == 2  # once per sync start

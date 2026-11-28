@@ -324,6 +324,34 @@ export interface WebhookEndpointCreated {
   replaced_previous: boolean
 }
 
+/** Sprint 4: a deal. `status` is the outcome; `stage`/`pipeline` are labels only. */
+export type OpportunityStatus = 'open' | 'won' | 'lost'
+
+export interface Opportunity {
+  id: string
+  organization_id: string
+  name: string
+  company_id: string | null
+  contact_id: string | null
+  owner_user_id: string | null
+  stage: string | null
+  pipeline: string | null
+  status: OpportunityStatus
+  /** Exact decimal string. */
+  amount: string | null
+  /** ISO 4217; null = unknown (never assumed, excluded from totals). */
+  currency: string | null
+  probability: string | null
+  expected_close_date: string | null
+  actual_close_date: string | null
+  description: string | null
+  source: 'manual' | 'hubspot' | 'salesforce'
+  integration_connection_id: string | null
+  created_by_user_id: string | null
+  created_at: string
+  updated_at: string
+}
+
 export interface IntegrationEventItem {
   id: string
   event_type: string

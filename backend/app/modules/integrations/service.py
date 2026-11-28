@@ -25,7 +25,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import status
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import Exists, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppError, ConflictError, NotFoundError
@@ -347,6 +347,22 @@ async def require_connection(
     return connection
 
 
+def _staged_is_mapped() -> Exists:
+    """A legacy staged deal that already became an opportunity (Sprint 4A-2):
+    counted once, as the opportunity, not twice."""
+    return (
+        select(ExternalRecordMapping.id)
+        .where(
+            ExternalRecordMapping.organization_id == ExternalObject.organization_id,
+            ExternalRecordMapping.integration_connection_id
+            == ExternalObject.integration_connection_id,
+            ExternalRecordMapping.object_type == ExternalObject.object_type,
+            ExternalRecordMapping.external_record_id == ExternalObject.external_record_id,
+        )
+        .exists()
+    )
+
+
 def _job_read(job: SyncJob | None) -> SyncJobRead | None:
     return SyncJobRead.model_validate(job) if job is not None else None
 
@@ -369,6 +385,7 @@ async def connection_view(
         .where(
             ExternalObject.organization_id == org,
             ExternalObject.integration_connection_id == connection.id,
+            ~_staged_is_mapped(),
         )
     )
     active = await session.scalar(
@@ -807,6 +824,7 @@ async def object_status(
         .where(
             ExternalObject.organization_id == org,
             ExternalObject.integration_connection_id == connection.id,
+            ~_staged_is_mapped(),
         )
         .group_by(ExternalObject.object_type)
     ):

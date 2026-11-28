@@ -42,7 +42,7 @@
 | `companies` | Accounts an organization sells to | `UNIQUE(organization_id, domain)`; `UNIQUE(organization_id, id)`; CHECK stage, non-negative numbers; money `NUMERIC(18,2)` + currency; optional account owner `owner_user_id` → composite FK to `organization_memberships` (Sprint 4, migration 0007) |
 | `contacts` | People | `UNIQUE(organization_id, email)`; composite FKs to company and owner (below) |
 | `leads` | Potential buyers | composite FKs to company, contact, owner; CHECK status/source/rating; CHECK converted ⇒ `converted_at` set |
-| `opportunities` | Potential deals (Sprint 4, migration 0007) | composite FKs to company, contact, owner (member) and integration connection; CHECK status ∈ open/won/lost, source ∈ manual/hubspot/salesforce, amount ≥ 0, probability 0–100, currency `^[A-Z]{3}$`, open ⇒ no `actual_close_date`, `source = manual` ⇔ no connection; money `NUMERIC(18,2)` + its own currency; indexes on (org, company / contact / owner / status / expected_close_date / created_at) |
+| `opportunities` | Potential deals (Sprint 4, migration 0007) | composite FKs to company, contact, owner (member) and integration connection; CHECK status ∈ open/won/lost, source ∈ manual/hubspot/salesforce, amount ≥ 0, probability 0–100, currency `^[A-Z]{3}$`, open ⇒ no `actual_close_date`, `source = manual` ⇔ no connection; money `NUMERIC(18,2)` + its own currency; indexes on (org, company / contact / owner / status / expected_close_date / created_at); `pipeline` label (0008). CRM deals map to rows here through `external_record_mappings` (`internal_record_type = 'opportunity'`, migration 0008) |
 | `audit_events` | Who did what, when | indexes `(organization_id, created_at)`, `(actor_user_id, created_at)`; JSONB `metadata` |
 
 ### Why separate *membership*, *contact* and *lead* tables?
@@ -139,7 +139,7 @@ All nine are organization-owned, have **forced RLS** with per-command policies, 
 | `sync_jobs` | Durable job state, counters, attempts, back-off (`run_after`), heartbeat | partial unique index: one pending/running job per connection + object type |
 | `sync_cursors` | Incremental position per connection + object type | unique (connection, object type) |
 | `external_record_mappings` | External id → REVNEX record, plus `synced_values` for the three-way merge | unique (connection, object type, external id) |
-| `external_objects` | Staged deals/opportunities (allow-listed fields only) | unique (connection, object type, external id) |
+| `external_objects` | Legacy (Sprint 3) staged deals/opportunities, kept; new deals become `opportunities` (Sprint 4A-2) | unique (connection, object type, external id) |
 | `integration_events` | Integration timeline | SELECT + INSERT only (append-only) |
 | `webhook_events` | Verified webhook events (SHA-256 of the event, no payload) | unique (connection, external event id): replay protection |
 
@@ -179,7 +179,7 @@ cd backend
 
 alembic upgrade head                                  # apply all migrations as the OWNER (MIGRATION_DATABASE_URL); safe to repeat
 python -m app.db.provision                            # give revnex_app its password from DATABASE_URL (safe to repeat)
-alembic current                                       # should print: 0007 (head)
+alembic current                                       # should print: 0008 (head)
 alembic history                                       # list all revisions
 alembic check                                         # fails if models changed without a migration
 alembic revision --autogenerate -m "add opportunities"  # generate a new migration from model changes

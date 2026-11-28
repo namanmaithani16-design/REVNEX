@@ -45,6 +45,8 @@ from app.modules.integrations.jobs import (
 )
 from app.modules.integrations.models import (
     ConnectionStatus,
+    ExternalObject,
+    ExternalRecordMapping,
     SyncCursor,
     SyncJob,
     SyncObjectType,
@@ -63,6 +65,8 @@ from app.modules.integrations.providers.base import (
 logger = logging.getLogger(__name__)
 
 LOCK_RETRY_SECONDS = 15
+# provider_metadata key: legacy staged deals were rebuilt as opportunities.
+STAGED_DEALS_REBUILT = "staged_deals_rebuilt_at"
 # Records changed in the provider during a run may be missed by that run
 # (offset paging over data that moves); the next run re-reads this window.
 CURSOR_OVERLAP = timedelta(minutes=5)
@@ -346,6 +350,16 @@ async def _execute(
         actor = job.requested_by_user_id or connection.connected_by_user_id
         connection_id = connection.id
         started_at = job.started_at or datetime.now(UTC)
+        # Sprint 4A-2: deals staged by Sprint 3 (external_objects) are rebuilt
+        # as opportunities from FRESH CRM data by one full read. Staged rows are
+        # kept; a marker on the connection makes this happen only once.
+        rebuild_staged = (
+            object_type is SyncObjectType.DEAL
+            and STAGED_DEALS_REBUILT not in connection.provider_metadata
+            and await _has_unmapped_staged_deals(session, organization_id, connection.id)
+        )
+        if rebuild_staged:
+            since = None
 
     stats = IngestionStats()
     initial_since = since
@@ -421,17 +435,66 @@ async def _execute(
                 object_type=object_type.value,
             )
             session.add(cursor)
-        if newest_seen is not None:
+        if stats.retry_without_timestamp:
+            # A record failed for a retryable reason and has no timestamp: do not
+            # move the cursor at all, so the next sync reads it again.
+            pass
+        elif newest_seen is not None:
             # Never past (job start - overlap): edits made in the CRM while we
             # were paging are picked up again next time (re-reading is
             # idempotent; missing an edit is not). Never move backwards.
             value = min(newest_seen, started_at - CURSOR_OVERLAP)
             if initial_since is not None:
                 value = max(value, initial_since)
+            if stats.retry_from is not None:
+                # Never past the earliest record that failed for a retryable
+                # reason (incremental reads use ">=", so it is read again).
+                value = min(value, stats.retry_from)
             cursor.cursor_value = value.isoformat()
         cursor.last_successful_sync_at = datetime.now(UTC)
+        if rebuild_staged and not (stats.retry_from or stats.retry_without_timestamp):
+            connection_row = await get_connection(session, organization_id, connection_id)
+            if connection_row is not None:
+                connection_row.provider_metadata = {
+                    **connection_row.provider_metadata,
+                    STAGED_DEALS_REBUILT: datetime.now(UTC).isoformat(),
+                }
+                record_integration_event(
+                    session,
+                    connection_row,
+                    "sync.staged_deals_rebuilt",
+                    "Deals staged before Sprint 4 were re-read and imported as opportunities "
+                    "(the staged copies are kept)",
+                )
         await session.commit()
     return stats
+
+
+async def _has_unmapped_staged_deals(
+    session: AsyncSession, organization_id: uuid.UUID, connection_id: uuid.UUID
+) -> bool:
+    """Legacy staged deals of this connection that have no opportunity yet."""
+    mapped = (
+        select(ExternalRecordMapping.id)
+        .where(
+            ExternalRecordMapping.organization_id == organization_id,
+            ExternalRecordMapping.integration_connection_id == connection_id,
+            ExternalRecordMapping.object_type == SyncObjectType.DEAL.value,
+            ExternalRecordMapping.external_record_id == ExternalObject.external_record_id,
+        )
+        .exists()
+    )
+    found = await session.scalar(
+        select(ExternalObject.id)
+        .where(
+            ExternalObject.organization_id == organization_id,
+            ExternalObject.integration_connection_id == connection_id,
+            ExternalObject.object_type == SyncObjectType.DEAL.value,
+            ~mapped,
+        )
+        .limit(1)
+    )
+    return found is not None
 
 
 async def _fetch(

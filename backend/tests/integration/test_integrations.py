@@ -44,6 +44,7 @@ from app.modules.integrations.sync import CURSOR_OVERLAP, JobResult, run_sync_jo
 from app.modules.integrations.webhooks import hubspot_signature
 from app.modules.integrations.worker import IntegrationWorker
 from app.modules.leads.models import Lead
+from app.modules.opportunities.models import Opportunity
 from tests.conftest import make_settings
 from tests.fake_crm import SF_INSTANCE, FakeCRM, salesforce_outbound_message, sf_stamp
 from tests.integration.conftest import Actor
@@ -220,7 +221,8 @@ async def test_providers_and_honest_not_configured_state(
     assert {p["key"]: p["configured"] for p in providers} == {"hubspot": True, "salesforce": True}
     hubspot = next(p for p in providers if p["key"] == "hubspot")
     assert hubspot["supports_webhooks"] and hubspot["encryption_configured"]
-    assert [o["maps_to"] for o in hubspot["objects"]] == ["company", "contact", "staged"]
+    # Sprint 4A-2: deals are imported as opportunities (no longer "staged").
+    assert [o["maps_to"] for o in hubspot["objects"]] == ["company", "contact", "opportunity"]
 
     # Same user against a server WITHOUT provider credentials or encryption keys.
     plain = AsyncClient(transport=ASGITransport(app=make_app()), base_url="http://testserver")
@@ -404,10 +406,19 @@ async def test_full_sync_imports_records_and_is_idempotent(
     ada_contact = next(c for c in contacts if c["first_name"] == "Ada")
     assert ada_contact["email"] == "ada@acme.com"  # normalized
     assert ada_contact["company_id"] == acme["id"]  # relationship preserved
-    deals = (await ada.get(f"{BASE}/{cid}/external-records", params={"object_type": "deal"})).json()
-    assert deals["items"][0]["name"] == "Acme renewal"
-    assert deals["items"][0]["data"]["amount"] == "12000.50"
-    assert deals["items"][0]["data"]["company_id"] == acme["id"]
+    # Sprint 4A-2: the deal is a CRM-sourced opportunity (no longer staged).
+    deals = (
+        await ada.get("/api/v1/opportunities", params={"integration_connection_id": cid})
+    ).json()["items"]
+    assert len(deals) == 1
+    deal = deals[0]
+    assert deal["name"] == "Acme renewal" and deal["amount"] == "12000.50"
+    assert deal["currency"] == "USD" and deal["company_id"] == acme["id"]
+    assert deal["source"] == "hubspot" and deal["integration_connection_id"] == cid
+    assert deal["stage"] == "contractsent" and deal["pipeline"] == "default"
+    assert deal["owner_user_id"] is None  # CRM owners are never mapped to REVNEX users
+    staged = await ada.get(f"{BASE}/{cid}/external-records", params={"object_type": "deal"})
+    assert staged.json()["total"] == 0  # nothing new is staged any more
     # A deal is NOT turned into a lead.
     assert (await ada.get("/api/v1/leads")).json()["total"] == 0
 
@@ -418,7 +429,8 @@ async def test_full_sync_imports_records_and_is_idempotent(
     assert sum(j["records_unchanged"] for j in latest) == 5
     assert await count(database, Company, ada.organization_id) == 2
     assert await count(database, Contact, ada.organization_id) == 2
-    assert await count(database, ExternalObject, ada.organization_id) == 1
+    assert await count(database, Opportunity, ada.organization_id) == 1
+    assert await count(database, ExternalObject, ada.organization_id) == 0
 
     objects = (await ada.get(f"{BASE}/{cid}/objects")).json()
     assert {o["object_type"]: o["records_linked"] for o in objects} == {

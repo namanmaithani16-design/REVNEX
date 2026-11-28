@@ -98,6 +98,18 @@ class AccountInfo:
 
 @dataclass(frozen=True, slots=True)
 class ExternalRecord:
+    """One provider record in REVNEX field names.
+
+    Deals / opportunities (``SyncObjectType.DEAL``) use **presence semantics**
+    (Sprint 4A-2): a key that is ABSENT means "the provider did not say" (the
+    property does not exist in that CRM account, or this endpoint does not
+    return it) and REVNEX leaves that field alone; a key that is present with
+    ``None`` means "the CRM value is empty" (cleared). Values are passed raw
+    (strings, Decimals, booleans) and parsed by the ingestion engine. Keys:
+    ``name, amount, currency, stage, pipeline, close_date, probability,
+    is_won, is_lost, is_closed, company_external_id, contact_external_id``.
+    """
+
     object_type: SyncObjectType
     external_id: str
     updated_at: datetime | None
@@ -118,7 +130,7 @@ class RecordPage:
 class ObjectDescription:
     object_type: SyncObjectType
     external_name: str
-    maps_to: str  # "company" / "contact" / "lead" / "staged"
+    maps_to: str  # "company" / "contact" / "lead" / "opportunity"
     description: str
 
 

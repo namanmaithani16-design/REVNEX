@@ -103,6 +103,9 @@ class Opportunity(OrganizationScopedMixin, TimestampMixin, Base):
     owner_user_id: Mapped[uuid.UUID | None]
     # Free-text stage label (e.g. "Negotiation", or a CRM pipeline stage).
     stage: Mapped[str | None] = mapped_column(String(100))
+    # Pipeline the stage belongs to (CRM pipelines; HubSpot stage ids are only
+    # unique within a pipeline). A label, like stage (Sprint 4A-2).
+    pipeline: Mapped[str | None] = mapped_column(String(100))
     status: Mapped[str] = mapped_column(
         String(10), default=OpportunityStatus.OPEN.value, server_default="open"
     )

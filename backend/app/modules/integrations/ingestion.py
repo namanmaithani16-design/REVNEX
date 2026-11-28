@@ -20,18 +20,26 @@ others):
    value, the user has not edited it and the new external value is applied;
    if it differs, the user changed it and REVNEX keeps the user's value
    (counted as a *conflict*). A record deleted in REVNEX is not re-created.
-5. Deals / opportunities have no REVNEX model yet: they are *staged* in
-   ``external_objects`` (allow-listed fields only).
+5. Deals / opportunities (Sprint 4A-2) become REVNEX **opportunities**,
+   mapped through the same ``external_record_mappings`` table. Only
+   opportunities created by THIS connection's sync are ever updated (never a
+   manual one, never matched by name). The three-way merge runs per field
+   GROUP: status + actual close date, and amount + currency, are kept or
+   replaced together, so a user edit can never be half-overwritten. Missing
+   fields are left alone, explicitly empty ones are cleared, and an update
+   older than the one already applied is ignored (out-of-order protection).
+   Legacy rows staged in ``external_objects`` (Sprint 3) are kept untouched.
 
 Running the same sync twice changes nothing the second time (idempotent):
 mappings are unique per external id and unchanged values are not rewritten.
 """
 
+import re
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any
 
@@ -46,7 +54,6 @@ from app.modules.companies.schemas import CompanyCreate
 from app.modules.contacts.models import Contact
 from app.modules.contacts.schemas import ContactCreate
 from app.modules.integrations.models import (
-    ExternalObject,
     ExternalRecordMapping,
     IntegrationConnection,
     InternalRecordType,
@@ -55,6 +62,7 @@ from app.modules.integrations.models import (
 from app.modules.integrations.providers.base import ExternalRecord
 from app.modules.leads.models import Lead, LeadSource, LeadStatus
 from app.modules.leads.schemas import LeadCreate
+from app.modules.opportunities.models import Opportunity, OpportunityStatus
 from app.schemas.common import normalize_domain
 
 MAX_SAMPLE_IDS = 10
@@ -86,6 +94,18 @@ class IngestionStats:
     linked_existing: int = 0
     reasons: Counter[str] = field(default_factory=Counter)
     samples: dict[str, list[str]] = field(default_factory=dict)
+    # Cursor safety: the earliest modification time of a record that failed
+    # for a RETRYABLE reason (a database conflict, e.g. a concurrent insert).
+    # The sync never moves its cursor past it, so the record is read again.
+    retry_from: datetime | None = None
+    # A retryable failure without a timestamp: the cursor must not move at all.
+    retry_without_timestamp: bool = False
+
+    def retry_later(self, updated_at: datetime | None) -> None:
+        if updated_at is None:
+            self.retry_without_timestamp = True
+        elif self.retry_from is None or updated_at < self.retry_from:
+            self.retry_from = updated_at
 
     def note(self, reason: str, external_id: str) -> None:
         self.reasons[reason] += 1
@@ -163,18 +183,25 @@ _INTERNAL_TYPES = {
     SyncObjectType.COMPANY: InternalRecordType.COMPANY,
     SyncObjectType.CONTACT: InternalRecordType.CONTACT,
     SyncObjectType.LEAD: InternalRecordType.LEAD,
+    SyncObjectType.DEAL: InternalRecordType.OPPORTUNITY,
 }
-_DEAL_FIELDS = (
-    "amount",
-    "currency",
-    "stage",
-    "pipeline",
-    "close_date",
-    "probability",
-    "is_closed",
-    "is_won",
-    "company_external_id",
+# Opportunity fields the CRM manages, merged in GROUPS: fields that only make
+# sense together are kept or replaced together. Owner, description and
+# anything else on an opportunity are REVNEX-only and never touched.
+_OPPORTUNITY_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("name",),
+    ("stage",),
+    ("pipeline",),
+    ("probability",),
+    ("expected_close_date",),
+    ("status", "actual_close_date"),
+    ("amount", "currency"),
+    ("company_id",),
+    ("contact_id",),
 )
+_CURRENCY = re.compile(r"^[A-Z]{3}$")
+_MAX_AMOUNT = Decimal("1e16")  # NUMERIC(18, 2)
+_TEXT_LIMITS = {"name": 200, "stage": 100, "pipeline": 100}
 
 
 def _json_value(value: Any) -> Any:
@@ -229,12 +256,16 @@ class IngestionEngine:
         try:
             async with self.session.begin_nested():
                 if record.object_type is SyncObjectType.DEAL:
-                    outcome = await self._stage(record)
+                    outcome = await self._apply_opportunity(record)
                 else:
                     outcome = await self._apply(record)
         except IntegrityError as exc:
+            # The SAVEPOINT rolled back this record only (opportunity AND its
+            # mapping together). Typically a concurrent insert of the same
+            # external record: retryable, so the cursor is held for it.
             constraint = violated_constraint(exc) or "integrity_error"
             self.stats.note(f"conflict:{constraint}", record.external_id)
+            self.stats.retry_later(record.updated_at)
             outcome = Outcome.FAILED
         self.stats.count(outcome)
         return outcome
@@ -462,51 +493,313 @@ class IngestionEngine:
             )
         )
 
-    # --- staged objects (deals / opportunities) ----------------------------------------
+    # --- opportunities (CRM deals) ------------------------------------------------------
 
-    async def _stage(self, record: ExternalRecord) -> Outcome:
-        name = record.fields.get("name")
-        data = {key: _json_value(record.fields.get(key)) for key in _DEAL_FIELDS}
-        company_internal = await self._resolve_company(record.fields.get("company_external_id"))
-        data["company_id"] = str(company_internal) if company_internal else None
-        data = {k: v for k, v in data.items() if v is not None}
-        link_known = "company_external_id" in record.fields
-        existing: ExternalObject | None = await self.session.scalar(
-            select(ExternalObject).where(
-                ExternalObject.organization_id == self.organization_id,
-                ExternalObject.integration_connection_id == self.connection.id,
-                ExternalObject.object_type == record.object_type.value,
-                ExternalObject.external_record_id == record.external_id,
+    async def _apply_opportunity(self, record: ExternalRecord) -> Outcome:
+        """One CRM deal -> one CRM-sourced REVNEX opportunity (never a manual one)."""
+        incoming = await self._opportunity_incoming(record)
+        if incoming is None:
+            return Outcome.FAILED
+        mapping = await self._mapping(SyncObjectType.DEAL, record.external_id)
+
+        if mapping is None:
+            # New external record: always a NEW opportunity. Opportunities have
+            # no strong identifier, so nothing is ever matched by name/amount:
+            # an existing (e.g. manual) opportunity is never linked or touched.
+            if not incoming.get("name"):
+                self.stats.note("missing:name", record.external_id)
+                return Outcome.SKIPPED
+            if "status" not in incoming:
+                incoming["status"] = OpportunityStatus.OPEN.value
+                incoming["actual_close_date"] = None
+            values = {key: value for key, value in incoming.items() if value is not None}
+            opportunity = Opportunity(
+                **values,
+                organization_id=self.organization_id,
+                source=self.connection.provider,
+                integration_connection_id=self.connection.id,
+                created_by_user_id=self.actor_user_id,
             )
-        )
-        now = datetime.now(UTC)
-        if existing is not None and not link_known:
-            # This fetch could not tell us the company (e.g. HubSpot search):
-            # keep the link we already know instead of erasing it.
-            for key in ("company_external_id", "company_id"):
-                if key in existing.data and key not in data:
-                    data[key] = existing.data[key]
-        if existing is None:
-            self.session.add(
-                ExternalObject(
-                    organization_id=self.organization_id,
-                    integration_connection_id=self.connection.id,
-                    provider=self.connection.provider,
-                    object_type=record.object_type.value,
-                    external_record_id=record.external_id,
-                    name=(str(name)[:255] if name else None),
-                    data=data,
-                    external_updated_at=record.updated_at,
-                    last_synced_at=now,
-                )
+            self.session.add(opportunity)
+            await self.session.flush()
+            # Remember every value the sync provided (also explicit empties), so
+            # later syncs can tell untouched fields from fields edited in REVNEX.
+            self._add_mapping(
+                record,
+                SyncObjectType.DEAL,
+                opportunity.id,
+                {key: _json_value(value) for key, value in incoming.items()},
             )
             await self.session.flush()
             return Outcome.CREATED
-        existing.last_synced_at = now
-        if existing.data == data and existing.name == (str(name)[:255] if name else None):
+
+        if mapping.internal_record_type != InternalRecordType.OPPORTUNITY.value:
+            self.stats.note("mapping_type_mismatch", record.external_id)
+            return Outcome.FAILED
+        target: Opportunity | None = await self.session.scalar(
+            select(Opportunity).where(
+                Opportunity.organization_id == self.organization_id,
+                Opportunity.id == mapping.internal_record_id,
+            )
+        )
+        if target is None:
+            # Deleted in REVNEX: respect that, do not re-create it.
+            self.stats.note("deleted_in_revnex", record.external_id)
+            return Outcome.SKIPPED
+        if target.integration_connection_id != self.connection.id or target.source != (
+            self.connection.provider
+        ):
+            # Defense in depth: a mapping must only ever lead to an opportunity
+            # this connection created. Never modify anything else.
+            self.stats.note("mapping_target_not_crm", record.external_id)
+            return Outcome.FAILED
+        if (
+            record.updated_at is not None
+            and mapping.external_updated_at is not None
+            and record.updated_at < mapping.external_updated_at
+        ):
+            # Out of order: an older version than the one already applied.
+            self.stats.note("stale_update", record.external_id)
             return Outcome.UNCHANGED
-        existing.data = data
-        existing.name = str(name)[:255] if name else None
-        existing.external_updated_at = record.updated_at
+        outcome = self._merge_groups(target, mapping, incoming)
+        if record.updated_at is not None:
+            mapping.external_updated_at = record.updated_at
+        mapping.last_synced_at = datetime.now(UTC)
         await self.session.flush()
-        return Outcome.UPDATED
+        return outcome
+
+    def _merge_groups(
+        self, target: Opportunity, mapping: ExternalRecordMapping, incoming: dict[str, Any]
+    ) -> Outcome:
+        """Three-way merge per field GROUP (see module docstring).
+
+        For each group the CRM sent: if REVNEX still holds what the sync last
+        wrote, apply the CRM value; if a user changed any field of the group,
+        keep the whole group and count one conflict."""
+        synced = dict(mapping.synced_values)
+        changed = False
+        for group in _OPPORTUNITY_GROUPS:
+            if not all(name in incoming for name in group):
+                continue  # not provided by the CRM this time: leave it alone
+            current = tuple(_json_value(getattr(target, name)) for name in group)
+            new = tuple(_json_value(incoming[name]) for name in group)
+            if not all(name in synced for name in group):
+                # Never written by the sync (e.g. a company link resolved later):
+                # fill it only if REVNEX has nothing there.
+                if all(value is None for value in current) and new != current:
+                    for name in group:
+                        setattr(target, name, incoming[name])
+                    changed = True
+                if all(value is None for value in current) or new == current:
+                    synced.update(zip(group, new, strict=True))
+                continue
+            last_synced = tuple(synced[name] for name in group)
+            if current != last_synced:
+                if current != new:
+                    self.stats.conflicts += 1  # edited in REVNEX: keep the user's values
+                continue
+            if new != current:
+                for name in group:
+                    setattr(target, name, incoming[name])
+                synced.update(zip(group, new, strict=True))
+                changed = True
+        if synced != mapping.synced_values:
+            mapping.synced_values = synced
+        return Outcome.UPDATED if changed else Outcome.UNCHANGED
+
+    async def _opportunity_incoming(self, record: ExternalRecord) -> dict[str, Any] | None:
+        """Neutral deal fields -> opportunity columns, with presence semantics.
+
+        Only fields the provider actually sent appear in the result (absent =
+        leave REVNEX alone). Problems are counted with external ids only.
+        Returns None when the record cannot be used at all."""
+        fields = record.fields
+        ext = record.external_id
+        out: dict[str, Any] = {}
+
+        for name, limit in _TEXT_LIMITS.items():
+            if name in fields:
+                text_value = _text(fields[name])
+                if text_value is not None and len(text_value) > limit:
+                    self.stats.note(f"truncated:{name}", ext)
+                    text_value = text_value[:limit].rstrip()
+                if name == "name" and text_value is None:
+                    continue  # a name cannot be cleared: leave it as it is
+                out[name] = text_value
+
+        # Amount + currency (a group). Exact Decimal; a currency is never assumed.
+        if "amount" in fields:
+            try:
+                amount_value = _decimal(fields["amount"])
+            except ValueError:
+                self.stats.note("dropped_invalid:amount", ext)
+            else:
+                if amount_value is not None and (
+                    amount_value < 0
+                    or amount_value >= _MAX_AMOUNT
+                    or amount_value != amount_value.quantize(Decimal("0.01"))
+                ):
+                    self.stats.note("dropped_invalid:amount", ext)
+                else:
+                    currency = _text(fields.get("currency"))
+                    if currency is not None:
+                        currency = currency.upper()
+                        if not _CURRENCY.match(currency):
+                            self.stats.note("dropped_invalid:currency", ext)
+                            currency = None
+                    if amount_value is not None and currency is None:
+                        # Kept, but excluded from every revenue total.
+                        self.stats.note("currency_unknown", ext)
+                    out["amount"] = (
+                        amount_value.quantize(Decimal("0.01")) if amount_value is not None else None
+                    )
+                    out["currency"] = currency
+
+        if "probability" in fields:
+            try:
+                probability = _decimal(fields["probability"])
+                if probability is not None and not Decimal(0) <= probability <= Decimal(100):
+                    raise ValueError("probability out of range")
+            except ValueError:
+                self.stats.note("dropped_invalid:probability", ext)
+            else:
+                out["probability"] = (
+                    probability.quantize(Decimal("0.01")) if probability is not None else None
+                )
+        else:
+            # The provider has no probability of a known scale: stored as NULL.
+            self.stats.note("probability_unknown", ext)
+
+        status = _outcome(fields)
+        if status is None and any(key in fields for key in ("is_won", "is_lost", "is_closed")):
+            self.stats.note("outcome_unknown", ext)
+            status = OpportunityStatus.OPEN.value
+        elif status is None:
+            self.stats.note("outcome_unknown", ext)
+
+        close_date: date | None = None
+        close_date_known = False
+        if "close_date" in fields:
+            try:
+                close_date = _date(fields["close_date"])
+                close_date_known = True
+            except ValueError:
+                self.stats.note("dropped_invalid:close_date", ext)
+        # One CRM close date: expected while open, actual once closed.
+        if status is not None:
+            out["status"] = status
+            if status == OpportunityStatus.OPEN.value:
+                out["actual_close_date"] = None
+                if close_date_known:
+                    out["expected_close_date"] = close_date
+            else:
+                out["actual_close_date"] = close_date if close_date_known else None
+        elif close_date_known:
+            out["expected_close_date"] = close_date
+
+        for external_key, column, kind in (
+            ("company_external_id", "company_id", SyncObjectType.COMPANY),
+            ("contact_external_id", "contact_id", SyncObjectType.CONTACT),
+        ):
+            if external_key not in fields:
+                continue
+            external_value = _text(fields[external_key])
+            if external_value is None:
+                out[column] = None  # the CRM says: no association
+                continue
+            internal = await self._resolve_existing(kind, external_value)
+            if internal is None:
+                # Not imported (yet): leave the link alone; a later sync fills it.
+                self.stats.note(f"association_pending:{kind.value}", ext)
+            else:
+                out[column] = internal
+        return out
+
+    async def _resolve_existing(self, kind: SyncObjectType, external_id: str) -> uuid.UUID | None:
+        """External company/contact id -> REVNEX id, only through THIS
+        connection's mappings, and only if the record still exists in this
+        organization (never created as a side effect)."""
+        mapping = await self._mapping(kind, external_id)
+        if mapping is None:
+            return None
+        model: type[Company] | type[Contact] = (
+            Company if kind is SyncObjectType.COMPANY else Contact
+        )
+        found = await self.session.scalar(
+            select(model.id).where(
+                model.organization_id == self.organization_id,
+                model.id == mapping.internal_record_id,
+            )
+        )
+        return found if isinstance(found, uuid.UUID) else None
+
+
+# --- parsing helpers for raw provider values ---------------------------------------------
+
+
+def _text(value: Any) -> str | None:
+    if value is None:
+        return None
+    text_value = str(value).strip()
+    return text_value or None
+
+
+def _decimal(value: Any) -> Decimal | None:
+    """Exact Decimal (never via float); None for empty; ValueError for garbage."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool | float):
+        # Providers must pass Decimals or strings: a float may already be inexact.
+        raise ValueError("not an exact number")
+    try:
+        parsed = Decimal(str(value).strip())
+    except InvalidOperation as exc:
+        raise ValueError("not a number") from exc
+    if not parsed.is_finite():
+        raise ValueError("not a finite number")
+    return parsed
+
+
+def _bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    return None
+
+
+def _outcome(fields: dict[str, Any]) -> str | None:
+    """open / won / lost from the CRM's outcome flags; None = cannot tell.
+
+    Stage names are never used to infer an outcome."""
+    is_won = _bool(fields.get("is_won"))
+    is_lost = _bool(fields.get("is_lost"))
+    is_closed = _bool(fields.get("is_closed"))
+    if is_won is True:
+        return OpportunityStatus.WON.value
+    if is_lost is True or (is_closed is True and is_won is False):
+        return OpportunityStatus.LOST.value
+    if is_closed is False or (is_won is False and is_lost is False):
+        return OpportunityStatus.OPEN.value
+    return None
+
+
+def _date(value: Any) -> date | None:
+    """ISO date, ISO datetime (date part, UTC) or epoch milliseconds; None for
+    empty; ValueError for garbage."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(UTC).date()
+    if isinstance(value, date):
+        return value
+    text_value = str(value).strip()
+    try:
+        if text_value.isdigit():
+            return datetime.fromtimestamp(int(text_value) / 1000, tz=UTC).date()
+        if len(text_value) == 10:
+            return date.fromisoformat(text_value)
+        parsed = datetime.fromisoformat(text_value.replace("Z", "+00:00"))
+    except (ValueError, OverflowError) as exc:
+        raise ValueError("not a date") from exc
+    return parsed.astimezone(UTC).date() if parsed.tzinfo else parsed.date()

@@ -78,7 +78,9 @@ class InternalRecordType(StrEnum):
     COMPANY = "company"
     CONTACT = "contact"
     LEAD = "lead"
+    # Legacy staging (Sprint 3); new deals map to opportunities (Sprint 4A-2).
     EXTERNAL_OBJECT = "external_object"
+    OPPORTUNITY = "opportunity"
 
 
 class WebhookStatus(StrEnum):
