@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ConflictError, InvalidReferenceError, NotFoundError
 from app.db.repository import OrganizationRepository, apply_sort, violated_constraint
+from app.modules.activities.links import unlink_activities
 from app.modules.audit.service import AuditEventType, record_event
 from app.modules.companies.service import require_company_in_org
 from app.modules.contacts.models import Contact, ContactLifecycleStage
@@ -209,6 +210,7 @@ async def delete_contact(
         )
         .values(contact_id=None)
     )
+    activities = await unlink_activities(session, ctx.organization_id, "contact_id", contact.id)
     record_event(
         session,
         AuditEventType.CONTACT_DELETED,
@@ -219,6 +221,7 @@ async def delete_contact(
         metadata={
             "leads_unlinked": result.rowcount,  # type: ignore[attr-defined]
             "opportunities_unlinked": opportunities.rowcount,  # type: ignore[attr-defined]
+            "activities_unlinked": activities,
         },
     )
     await session.delete(contact)

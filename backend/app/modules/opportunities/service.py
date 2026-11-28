@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppError, NotFoundError
 from app.db.repository import OrganizationRepository, apply_sort
+from app.modules.activities.links import unlink_activities
 from app.modules.audit.service import AuditEventType, record_event
 from app.modules.companies.service import require_company_in_org
 from app.modules.contacts.service import require_contact_in_org
@@ -218,6 +219,9 @@ async def delete_opportunity(
     )
     if opportunity is None:
         raise NotFoundError("Opportunity not found.")
+    activities = await unlink_activities(
+        session, ctx.organization_id, "opportunity_id", opportunity.id
+    )
     record_event(
         session,
         AuditEventType.OPPORTUNITY_DELETED,
@@ -225,7 +229,11 @@ async def delete_opportunity(
         organization_id=ctx.organization_id,
         resource_type=RESOURCE,
         resource_id=opportunity.id,
-        metadata={"status": opportunity.status, "source": opportunity.source},
+        metadata={
+            "status": opportunity.status,
+            "source": opportunity.source,
+            "activities_unlinked": activities,
+        },
     )
     await session.delete(opportunity)
     await session.commit()

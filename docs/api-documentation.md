@@ -146,6 +146,8 @@ The id sent by the client is only a request, never proof. If you are not a membe
 | Delete companies | ✅ | ✅ | ❌ | ❌ |
 | View opportunities; create them; update those they own or created (`opportunities:read/create/update_own`) | ✅ | ✅ | ✅ | ✅ |
 | Update **any** opportunity; delete opportunities (`opportunities:update_any/delete`) | ✅ | ✅ | ✅ | ❌ |
+| View and log activities; update **and delete** those they own or created (`activities:read/create/update_own/delete_own`) | ✅ | ✅ | ✅ | ✅ |
+| Update or delete **any** activity (`activities:update_any/delete_any`) | ✅ | ✅ | ✅ | ❌ |
 | Edit organization settings; invite/suspend/remove members; change roles; read the audit log | ✅ | ✅ | ❌ | ❌ |
 | Grant or remove the **Owner** role (ownership transfer) | ✅ | ❌ | ❌ | ❌ |
 | View integrations, sync history and events (`integrations:read`) | ✅ | ✅ | ✅ | ✅ |
@@ -258,6 +260,31 @@ Response: `{ "lead", "contact", "company", "created_contact", "created_company" 
 ```
 
 ---
+
+## 5b. Activities (Sprint 4B)
+
+Customer interactions: **calls, meetings, emails, notes**. Separate from the audit log (`/organizations/{id}/audit-events`, security and administration only). All under `/api/v1/activities`, organization-scoped.
+
+| Method & path | Permission | Purpose |
+|---|---|---|
+| `GET /activities` | `activities:read` | The timeline, newest first, paginated. Every timeline is this one list: organization-wide, or with `company_id` / `contact_id` / `lead_id` / `opportunity_id` |
+| `POST /activities` | `activities:create` | Log an activity (always `source = manual`; CRM activities can never be created here) → `201` |
+| `GET /activities/{id}` | `activities:read` | One activity (`404` for other organizations) |
+| `PATCH /activities/{id}` | `activities:update_own` (own) / `activities:update_any` | Change fields; the combined result is validated |
+| `DELETE /activities/{id}` | `activities:delete_own` (own) / `activities:delete_any` | `204` |
+
+**List parameters:** `page`, `page_size` (1–100), `q` (title and description, case-insensitive, `%` / `_` literal), `activity_type` (repeatable: `?activity_type=call&activity_type=email`), `source`, `owner_user_id`, `company_id`, `contact_id`, `lead_id`, `opportunity_id`, `occurred_from` / `occurred_to` (inclusive, ISO 8601 **with a timezone**, else `422`), `sort` = `-occurred_at` (default), `occurred_at`, `-created_at`, `created_at`.
+
+**Fields and rules**
+
+- `activity_type` (`call|meeting|email|note`), `title` (1–200, trimmed), `description` (≤ 10,000), `occurred_at` (required, **with a timezone**; stored and returned in UTC; may be in the future: a scheduled call or meeting, flagged `is_scheduled: true` in responses).
+- `direction` (`inbound|outbound`) only for calls and emails; `duration_minutes` (0–1440) only for calls and meetings. Other combinations → `422`.
+- Owner defaults to the creator; assigning someone else needs `records:assign`; must be an active member. `created_by_user_id` / `updated_by_user_id` are set by the server.
+- **Links** (all optional): one company, contact, lead and opportunity, each in the same organization (`422 invalid_reference` otherwise, same message as for unknown ids). Without `company_id`, the company is **inferred** from the linked contact / lead / opportunity when they agree; if they belong to different companies, or an explicit `company_id` differs from theirs → `422 inconsistent_associations`. Links are re-validated whenever a link changes in a `PATCH`.
+- **Deleting** a linked company, contact, lead or opportunity keeps the activity and clears that link (`activities_unlinked` is reported in the deletion's audit event). **Lead conversion** fills the new contact and company on the lead's activities where those links are empty (same transaction; nothing is overwritten).
+- Audit: `activity.created` / `activity.updated` / `activity.deleted` with the activity type, source and changed field **names** only (never titles or descriptions).
+
+Error codes: `invalid_activity` (422, e.g. a type change that leaves an invalid direction), `inconsistent_associations` (422), `invalid_reference` (422), `not_record_owner` (403).
 
 ## 5a. Integrations (Sprint 3)
 

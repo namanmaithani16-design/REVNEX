@@ -14,7 +14,7 @@ function renderSidebar(path = '/') {
 }
 
 describe('Sidebar', () => {
-  it('renders all twelve REVNEX sections in order', () => {
+  it('renders all thirteen REVNEX sections in order', () => {
     renderSidebar()
     const nav = screen.getByRole('navigation', { name: 'Main navigation' })
     const labels = within(nav)
@@ -25,6 +25,7 @@ describe('Sidebar', () => {
       'Overview',
       'Companies',
       'Leads & Contacts',
+      'Activities', // Sprint 4B
       'Sales Pipeline',
       'Customer 360',
       'Data & Integrations',
@@ -42,7 +43,7 @@ describe('Sidebar', () => {
     const unavailable = NAV_ITEMS.filter((item) => !item.available)
     expect(screen.getAllByText('Soon')).toHaveLength(unavailable.length)
     // Built sections (Sprints 1-3): plain links without a "Soon" badge.
-    for (const name of ['Overview', 'Companies', 'Leads & Contacts', 'Data & Integrations', 'Settings']) {
+    for (const name of ['Overview', 'Companies', 'Leads & Contacts', 'Activities', 'Data & Integrations', 'Settings']) {
       expect(screen.getByRole('link', { name: new RegExp(`^${name}$`) })).toBeInTheDocument()
     }
     // Unbuilt sections still say when they arrive.

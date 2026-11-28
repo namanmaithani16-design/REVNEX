@@ -47,6 +47,14 @@ class Permission(StrEnum):
     OPPORTUNITIES_UPDATE_ANY = "opportunities:update_any"
     OPPORTUNITIES_DELETE = "opportunities:delete"
 
+    # Activities (Sprint 4B): members manage their OWN (incl. delete).
+    ACTIVITIES_READ = "activities:read"
+    ACTIVITIES_CREATE = "activities:create"
+    ACTIVITIES_UPDATE_OWN = "activities:update_own"
+    ACTIVITIES_UPDATE_ANY = "activities:update_any"
+    ACTIVITIES_DELETE_OWN = "activities:delete_own"
+    ACTIVITIES_DELETE_ANY = "activities:delete_any"
+
     # Set a record's owner to someone other than yourself.
     RECORDS_ASSIGN = "records:assign"
 
@@ -72,6 +80,10 @@ _MEMBER = frozenset(
         Permission.OPPORTUNITIES_READ,
         Permission.OPPORTUNITIES_CREATE,
         Permission.OPPORTUNITIES_UPDATE_OWN,
+        Permission.ACTIVITIES_READ,
+        Permission.ACTIVITIES_CREATE,
+        Permission.ACTIVITIES_UPDATE_OWN,
+        Permission.ACTIVITIES_DELETE_OWN,
         Permission.INTEGRATIONS_READ,
     }
 )
@@ -84,6 +96,8 @@ _MANAGER = _MEMBER | {
     Permission.LEADS_DELETE,
     Permission.OPPORTUNITIES_UPDATE_ANY,
     Permission.OPPORTUNITIES_DELETE,
+    Permission.ACTIVITIES_UPDATE_ANY,
+    Permission.ACTIVITIES_DELETE_ANY,
     Permission.RECORDS_ASSIGN,
     Permission.INTEGRATIONS_SYNC,
 }

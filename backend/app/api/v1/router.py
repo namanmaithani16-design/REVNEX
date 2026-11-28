@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from app.api.v1.endpoints import dev, health
 from app.core.config import Settings
+from app.modules.activities.router import router as activities_router
 from app.modules.companies.router import router as companies_router
 from app.modules.contacts.router import router as contacts_router
 from app.modules.dashboard.router import router as dashboard_router
@@ -24,6 +25,7 @@ def build_api_router(settings: Settings) -> APIRouter:
     api_router.include_router(contacts_router)
     api_router.include_router(leads_router)
     api_router.include_router(opportunities_router)
+    api_router.include_router(activities_router)
     api_router.include_router(dashboard_router)
     api_router.include_router(integrations_router)
     api_router.include_router(webhook_router)

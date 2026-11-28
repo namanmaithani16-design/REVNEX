@@ -8,6 +8,7 @@ import { DetailList, EmptyTable, ErrorState, TableCard, Td, Th } from '../../com
 import { SearchInput } from '../../components/crm/SearchInput'
 import { Badge } from '../../components/ui/Badge'
 import { Button, ButtonLink } from '../../components/ui/Button'
+import { ActivityTimeline } from '../../components/activities/ActivityTimeline'
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog'
 import { FilterSelect } from '../../components/ui/Field'
 import { Pagination } from '../../components/ui/Pagination'
@@ -372,6 +373,11 @@ export function LeadDetailPage() {
                 : 'When this lead is ready, convert it into a contact (and optionally a company).'}
             </p>
           )}
+        </Panel>
+      </div>
+      <div className="mt-6">
+        <Panel title="Activity">
+          <ActivityTimeline links={{ lead_id: lead.id }} />
         </Panel>
       </div>
       <ConfirmDialog

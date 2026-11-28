@@ -43,6 +43,7 @@
 | `contacts` | People | `UNIQUE(organization_id, email)`; composite FKs to company and owner (below) |
 | `leads` | Potential buyers | composite FKs to company, contact, owner; CHECK status/source/rating; CHECK converted ⇒ `converted_at` set |
 | `opportunities` | Potential deals (Sprint 4, migration 0007) | composite FKs to company, contact, owner (member) and integration connection; CHECK status ∈ open/won/lost, source ∈ manual/hubspot/salesforce, amount ≥ 0, probability 0–100, currency `^[A-Z]{3}$`, open ⇒ no `actual_close_date`, `source = manual` ⇔ no connection; money `NUMERIC(18,2)` + its own currency; indexes on (org, company / contact / owner / status / expected_close_date / created_at); `pipeline` label (0008). CRM deals map to rows here through `external_record_mappings` (`internal_record_type = 'opportunity'`, migration 0008) |
+| `activities` | Customer interactions: calls, meetings, emails, notes (Sprint 4B, migration 0009) | composite FKs to company, contact, lead, opportunity, owner (member) and integration connection, **no cascades** from linked records (the services clear the link on delete); CHECK type, source, direction only for call/email, duration 0–1440 only for call/meeting, `source = manual` ⇔ no connection; `occurred_at` timestamptz (may be future = scheduled); timeline indexes (org, [link,] occurred_at). Separate from `audit_events` |
 | `audit_events` | Who did what, when | indexes `(organization_id, created_at)`, `(actor_user_id, created_at)`; JSONB `metadata` |
 
 ### Why separate *membership*, *contact* and *lead* tables?
@@ -99,7 +100,7 @@ Two logins, two jobs:
 
 ## 3b. Row-Level Security design
 
-**Tables with RLS (ENABLE + FORCE):** `companies`, `contacts`, `leads`, `organizations`, `organization_memberships`, `audit_events`; the nine integration tables (section 3c); `opportunities` (Sprint 4, same four per-command policies as `companies`).
+**Tables with RLS (ENABLE + FORCE):** `companies`, `contacts`, `leads`, `organizations`, `organization_memberships`, `audit_events`; the nine integration tables (section 3c); `opportunities` and `activities` (Sprint 4, same four per-command policies as `companies`).
 
 **Tenant context** lives in two *transaction-local* settings, set by the API (`app/db/tenancy.py`) with `set_config(name, value, is_local => true)`:
 
@@ -179,7 +180,7 @@ cd backend
 
 alembic upgrade head                                  # apply all migrations as the OWNER (MIGRATION_DATABASE_URL); safe to repeat
 python -m app.db.provision                            # give revnex_app its password from DATABASE_URL (safe to repeat)
-alembic current                                       # should print: 0008 (head)
+alembic current                                       # should print: 0009 (head)
 alembic history                                       # list all revisions
 alembic check                                         # fails if models changed without a migration
 alembic revision --autogenerate -m "add opportunities"  # generate a new migration from model changes

@@ -4,6 +4,7 @@ import {
   Building2,
   CalendarClock,
   Cable,
+  CalendarCheck,
   CircleUserRound,
   KanbanSquare,
   LayoutDashboard,
@@ -62,6 +63,15 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         available: true,
         plannedSprint: 2,
         description: 'People at those companies, from first touch through qualification.',
+      },
+      {
+        key: 'activities',
+        label: 'Activities',
+        path: '/activities',
+        icon: CalendarCheck,
+        available: true,
+        plannedSprint: 4,
+        description: 'Calls, meetings, emails and notes with your customers, newest first.',
       },
       {
         key: 'pipeline',

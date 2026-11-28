@@ -28,6 +28,7 @@ from app.core.exceptions import (
 )
 from app.db.repository import violated_constraint
 from app.db.tenancy import set_current_organization, set_current_user
+from app.modules.activities.models import Activity
 from app.modules.audit.service import AuditEventType, record_event
 from app.modules.companies.models import Company
 from app.modules.contacts.models import Contact
@@ -421,11 +422,14 @@ async def remove_membership(
 
     # Records owned by the departing member become unassigned. (The composite
     # foreign key requires owners to be members, so this must happen first.)
-    owned_models: tuple[type[Company] | type[Contact] | type[Lead] | type[Opportunity], ...] = (
+    owned_models: tuple[
+        type[Company] | type[Contact] | type[Lead] | type[Opportunity] | type[Activity], ...
+    ] = (
         Company,
         Contact,
         Lead,
         Opportunity,
+        Activity,
     )
     for model in owned_models:
         await session.execute(

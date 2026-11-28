@@ -7,6 +7,7 @@ import { LeadsContactsTabs } from '../../components/crm/LeadsContactsTabs'
 import { DetailList, EmptyTable, ErrorState, TableCard, Td, Th } from '../../components/crm/ListStates'
 import { SearchInput } from '../../components/crm/SearchInput'
 import { Button, ButtonLink } from '../../components/ui/Button'
+import { ActivityTimeline } from '../../components/activities/ActivityTimeline'
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog'
 import { FilterSelect } from '../../components/ui/Field'
 import { Pagination } from '../../components/ui/Pagination'
@@ -316,6 +317,11 @@ export function ContactDetailPage() {
           ]}
         />
       </Panel>
+      <div className="mt-6">
+        <Panel title="Activity">
+          <ActivityTimeline links={{ contact_id: contact.id }} />
+        </Panel>
+      </div>
       <ConfirmDialog
         open={confirming}
         title={`Delete ${fullName(contact)}?`}

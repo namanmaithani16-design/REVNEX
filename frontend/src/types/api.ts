@@ -392,3 +392,34 @@ export interface ConnectionTestResult {
   external_account_name: string | null
   message: string
 }
+
+// --- Activities (Sprint 4B) ---------------------------------------------------------------
+
+export type ActivityType = 'call' | 'meeting' | 'email' | 'note'
+export type ActivityDirection = 'inbound' | 'outbound'
+
+/** A customer interaction. Separate from the audit log (security/admin). */
+export interface Activity {
+  id: string
+  organization_id: string
+  activity_type: ActivityType
+  title: string
+  description: string | null
+  /** ISO 8601 with timezone (UTC from the API). May be in the future. */
+  occurred_at: string
+  direction: ActivityDirection | null
+  duration_minutes: number | null
+  owner_user_id: string | null
+  company_id: string | null
+  contact_id: string | null
+  lead_id: string | null
+  opportunity_id: string | null
+  source: 'manual' | 'hubspot' | 'salesforce'
+  integration_connection_id: string | null
+  created_by_user_id: string | null
+  updated_by_user_id: string | null
+  created_at: string
+  updated_at: string
+  /** occurred_at is in the future: planned, not completed. */
+  is_scheduled: boolean
+}

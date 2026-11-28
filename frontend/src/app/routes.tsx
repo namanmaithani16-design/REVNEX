@@ -3,6 +3,7 @@ import type { RouteObject } from 'react-router'
 import { RedirectIfAuthenticated, RequireAuth, RequireOrganization } from '../components/auth/RouteGuards'
 import { AppLayout } from '../layouts/AppLayout'
 import { AuthLayout } from '../layouts/AuthLayout'
+import { ActivitiesPage } from '../pages/activities/ActivitiesPage'
 import { ComingSoonPage } from '../pages/ComingSoonPage'
 import { CompaniesPage } from '../pages/companies/CompaniesPage'
 import { CompanyDetailPage, EditCompanyPage, NewCompanyPage } from '../pages/companies/CompanyPages'
@@ -72,6 +73,7 @@ export const routes: RouteObject[] = [
               { path: 'leads/contacts/:contactId/edit', element: <EditContactPage /> },
               { path: 'leads/:leadId', element: <LeadDetailPage /> },
               { path: 'leads/:leadId/edit', element: <EditLeadPage /> },
+              { path: 'activities', element: <ActivitiesPage /> },
               { path: 'settings', element: <SettingsPage /> },
               { path: 'integrations', element: <IntegrationsPage /> },
               { path: 'integrations/oauth/callback', element: <OAuthCallbackPage /> },

@@ -115,16 +115,16 @@ jobs:
                    "external_record_mappings", "external_objects",
                    "integration_events", "webhook_events",
                    # Sprint 4
-                   "opportunities"])
+                   "opportunities", "activities"])
               assert not unforced, unforced
               missing = await conn.fetchval(
-                  "SELECT 16 - count(*) FROM pg_class WHERE relname = ANY($1::text[])",
+                  "SELECT 17 - count(*) FROM pg_class WHERE relname = ANY($1::text[])",
                   ["companies", "contacts", "leads", "organizations",
                    "organization_memberships", "audit_events",
                    "integration_connections", "integration_credentials",
                    "integration_oauth_states", "sync_jobs", "sync_cursors",
                    "external_record_mappings", "external_objects",
-                   "integration_events", "webhook_events", "opportunities"])
+                   "integration_events", "webhook_events", "opportunities", "activities"])
               assert missing == 0, f"{missing} expected tables do not exist"
               await conn.close()
           asyncio.run(main())

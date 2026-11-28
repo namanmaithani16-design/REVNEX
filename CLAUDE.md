@@ -21,6 +21,7 @@ The owner is learning GTM engineering. When explaining decisions, keep it short 
 - `backend/app/db/provision.py`: `python -m app.db.provision` gives the runtime role `revnex_app` its password
 - `backend/app/modules/identity/cleanup.py`: `python -m app.modules.identity.cleanup` (expired sessions/tokens)
 - `backend/app/modules/integrations/`: CRM connectors. `providers/` (one file per provider + `base.py` interface + `registry.py`), `crypto.py` (AES-GCM), `credentials.py`, `ingestion.py` (provider-neutral), `jobs.py`/`sync.py`/`queue.py`/`worker.py` (Redis-stream worker), `webhooks.py`. See docs/integrations.md
+- `backend/app/modules/opportunities/` (Sprint 4A) and `backend/app/modules/activities/` (Sprint 4B): deals and customer interactions. Activities are NOT the audit log; deleting a linked record must unlink activities (`activities/links.py`), never delete them
 - `backend/app/worker.py`: `python -m app.worker` (background worker process)
 - `backend/alembic/`: async migrations; the URL comes from settings, never from `alembic.ini`
 - `frontend/src/app/`: config, navigation (single source of truth for sidebar + routes), routes, providers

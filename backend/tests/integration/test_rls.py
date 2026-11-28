@@ -24,7 +24,7 @@ from app.modules.companies.models import Company
 from tests.conftest import make_settings
 from tests.integration.test_tenant_isolation import Tenant, _tenant
 
-TENANT_TABLES = ("companies", "contacts", "leads", "opportunities")
+TENANT_TABLES = ("companies", "contacts", "leads", "opportunities", "activities")
 ALL_RLS_TABLES = (*TENANT_TABLES, "organizations", "organization_memberships", "audit_events")
 
 
@@ -169,6 +169,7 @@ async def test_rls_blocks_cross_tenant_updates_and_deletes(
         "contacts": b.contact["id"],
         "leads": b.lead["id"],
         "opportunities": b.opportunity["id"],
+        "activities": b.activity["id"],
     }
     async with app_database.engine.begin() as connection:
         await _as_tenant(connection, a.org)
@@ -207,11 +208,14 @@ async def test_rls_blocks_cross_tenant_updates_and_deletes(
         "INSERT INTO organization_memberships (id, organization_id, user_id, role, status) "
         "VALUES (gen_random_uuid(), :b, :user, 'owner', 'active')",
         "INSERT INTO opportunities (id, organization_id, name) VALUES (gen_random_uuid(), :b, 'x')",
+        "INSERT INTO activities (id, organization_id, activity_type, title, occurred_at) "
+        "VALUES (gen_random_uuid(), :b, 'note', 'x', now())",
         "INSERT INTO audit_events (id, organization_id, event_type) "
         "VALUES (gen_random_uuid(), :b, 'forged')",
         # Moving one of A's rows into B is an UPDATE that fails WITH CHECK.
         "UPDATE companies SET organization_id = :b",
         "UPDATE opportunities SET organization_id = :b",
+        "UPDATE activities SET organization_id = :b",
     ],
 )
 async def test_rls_rejects_writing_rows_into_another_tenant(

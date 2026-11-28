@@ -6,6 +6,7 @@ import { PageHeader } from '../../components/PageHeader'
 import { DetailList, ErrorState } from '../../components/crm/ListStates'
 import { Badge } from '../../components/ui/Badge'
 import { Button, ButtonLink } from '../../components/ui/Button'
+import { ActivityTimeline } from '../../components/activities/ActivityTimeline'
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog'
 import { Panel } from '../../components/ui/Panel'
 import { LoadingBlock } from '../../components/ui/Spinner'
@@ -244,6 +245,11 @@ export function CompanyDetailPage() {
             </div>
           )}
           {!related.data && related.error === null && <LoadingBlock />}
+        </Panel>
+      </div>
+      <div className="mt-6">
+        <Panel title="Activity">
+          <ActivityTimeline links={{ company_id: company.id }} />
         </Panel>
       </div>
       <ConfirmDialog

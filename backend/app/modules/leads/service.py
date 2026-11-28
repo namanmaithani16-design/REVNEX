@@ -4,11 +4,13 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ConflictError, NotFoundError
 from app.db.repository import OrganizationRepository, apply_sort
+from app.modules.activities.links import unlink_activities
+from app.modules.activities.models import Activity
 from app.modules.audit.service import AuditEventType, record_event
 from app.modules.companies.models import Company
 from app.modules.companies.schemas import CompanyCreate
@@ -171,6 +173,8 @@ async def delete_lead(session: AsyncSession, ctx: OrganizationContext, lead_id: 
     lead = await LeadRepository(session, ctx.organization_id).get(lead_id, lock=True)
     if lead is None:
         raise NotFoundError("Lead not found.")
+    # Activities stay (history); they just lose the lead link.
+    activities = await unlink_activities(session, ctx.organization_id, "lead_id", lead.id)
     record_event(
         session,
         AuditEventType.LEAD_DELETED,
@@ -178,7 +182,7 @@ async def delete_lead(session: AsyncSession, ctx: OrganizationContext, lead_id: 
         organization_id=ctx.organization_id,
         resource_type=RESOURCE,
         resource_id=lead.id,
-        metadata={"status": lead.status},
+        metadata={"status": lead.status, "activities_unlinked": activities},
     )
     await session.delete(lead)
     await session.commit()
@@ -258,6 +262,10 @@ async def convert_lead(
     lead.contact_id = contact.id
     lead.company_id = company.id if company else lead.company_id
     await session.flush()
+    # 4. The lead's activities follow the person: fill the new contact (and
+    #    company) where those links are EMPTY; never overwrite an existing one.
+    #    Same transaction: a failed conversion leaves no partial update.
+    carried = await _carry_activities(session, ctx.organization_id, lead)
     record_event(
         session,
         AuditEventType.LEAD_CONVERTED,
@@ -270,10 +278,37 @@ async def convert_lead(
             "company_id": str(company.id) if company else None,
             "created_contact": created_contact,
             "created_company": created_company,
+            "activities_linked": carried,
         },
     )
     await session.commit()
     return lead, contact, company, created_contact, created_company
+
+
+async def _carry_activities(session: AsyncSession, organization_id: uuid.UUID, lead: Lead) -> int:
+    """Fill the converted contact / company on the lead's activities where
+    those links are EMPTY (COALESCE keeps any existing link). One statement,
+    so the returned count is exactly the number of activities changed."""
+    targets = [
+        getattr(Activity, column).is_(None)
+        for column, value in (("contact_id", lead.contact_id), ("company_id", lead.company_id))
+        if value is not None
+    ]
+    if not targets:
+        return 0
+    result = await session.execute(
+        update(Activity)
+        .where(
+            Activity.organization_id == organization_id,
+            Activity.lead_id == lead.id,
+            or_(*targets),
+        )
+        .values(
+            contact_id=func.coalesce(Activity.contact_id, lead.contact_id),
+            company_id=func.coalesce(Activity.company_id, lead.company_id),
+        )
+    )
+    return int(result.rowcount)  # type: ignore[attr-defined]
 
 
 async def _is_active_owner(session: AsyncSession, ctx: OrganizationContext, lead: Lead) -> bool:

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ConflictError, InvalidReferenceError, NotFoundError
 from app.db.repository import OrganizationRepository, apply_sort, violated_constraint
+from app.modules.activities.links import unlink_activities
 from app.modules.audit.service import AuditEventType, record_event
 from app.modules.companies.models import Company, CompanyLifecycleStage
 from app.modules.companies.schemas import CompanyCreate, CompanySort, CompanyUpdate
@@ -202,6 +203,9 @@ async def delete_company(
             .values(company_id=None)
         )
         unlinked[label] = result.rowcount  # type: ignore[attr-defined]
+    unlinked["activities_unlinked"] = await unlink_activities(
+        session, ctx.organization_id, "company_id", company.id
+    )
     record_event(
         session,
         AuditEventType.COMPANY_DELETED,
