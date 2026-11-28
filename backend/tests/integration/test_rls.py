@@ -24,7 +24,7 @@ from app.modules.companies.models import Company
 from tests.conftest import make_settings
 from tests.integration.test_tenant_isolation import Tenant, _tenant
 
-TENANT_TABLES = ("companies", "contacts", "leads")
+TENANT_TABLES = ("companies", "contacts", "leads", "opportunities")
 ALL_RLS_TABLES = (*TENANT_TABLES, "organizations", "organization_memberships", "audit_events")
 
 
@@ -164,7 +164,12 @@ async def test_rls_blocks_cross_tenant_updates_and_deletes(
     app_database: Database, database: Database, tenants: tuple[Tenant, Tenant]
 ) -> None:
     a, b = tenants
-    targets = {"companies": b.company["id"], "contacts": b.contact["id"], "leads": b.lead["id"]}
+    targets = {
+        "companies": b.company["id"],
+        "contacts": b.contact["id"],
+        "leads": b.lead["id"],
+        "opportunities": b.opportunity["id"],
+    }
     async with app_database.engine.begin() as connection:
         await _as_tenant(connection, a.org)
         for table, record_id in targets.items():
@@ -201,10 +206,12 @@ async def test_rls_blocks_cross_tenant_updates_and_deletes(
         "VALUES (gen_random_uuid(), :b, 'x', 'y', 'x@y.com', 'new', 'website')",
         "INSERT INTO organization_memberships (id, organization_id, user_id, role, status) "
         "VALUES (gen_random_uuid(), :b, :user, 'owner', 'active')",
+        "INSERT INTO opportunities (id, organization_id, name) VALUES (gen_random_uuid(), :b, 'x')",
         "INSERT INTO audit_events (id, organization_id, event_type) "
         "VALUES (gen_random_uuid(), :b, 'forged')",
         # Moving one of A's rows into B is an UPDATE that fails WITH CHECK.
         "UPDATE companies SET organization_id = :b",
+        "UPDATE opportunities SET organization_id = :b",
     ],
 )
 async def test_rls_rejects_writing_rows_into_another_tenant(

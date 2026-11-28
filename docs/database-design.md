@@ -39,9 +39,10 @@
 | `password_reset_tokens` | One-time password-reset tokens | `UNIQUE(token_hash)`; `expires_at`, `used_at` |
 | `organizations` | Tenants | `UNIQUE(slug)` |
 | `organization_memberships` | Which user belongs to which organization, with what role | `UNIQUE(organization_id, user_id)`; CHECK role ∈ owner/admin/manager/member; CHECK status ∈ active/invited/suspended |
-| `companies` | Accounts an organization sells to | `UNIQUE(organization_id, domain)`; `UNIQUE(organization_id, id)`; CHECK stage, non-negative numbers; money `NUMERIC(18,2)` + currency |
+| `companies` | Accounts an organization sells to | `UNIQUE(organization_id, domain)`; `UNIQUE(organization_id, id)`; CHECK stage, non-negative numbers; money `NUMERIC(18,2)` + currency; optional account owner `owner_user_id` → composite FK to `organization_memberships` (Sprint 4, migration 0007) |
 | `contacts` | People | `UNIQUE(organization_id, email)`; composite FKs to company and owner (below) |
 | `leads` | Potential buyers | composite FKs to company, contact, owner; CHECK status/source/rating; CHECK converted ⇒ `converted_at` set |
+| `opportunities` | Potential deals (Sprint 4, migration 0007) | composite FKs to company, contact, owner (member) and integration connection; CHECK status ∈ open/won/lost, source ∈ manual/hubspot/salesforce, amount ≥ 0, probability 0–100, currency `^[A-Z]{3}$`, open ⇒ no `actual_close_date`, `source = manual` ⇔ no connection; money `NUMERIC(18,2)` + its own currency; indexes on (org, company / contact / owner / status / expected_close_date / created_at) |
 | `audit_events` | Who did what, when | indexes `(organization_id, created_at)`, `(actor_user_id, created_at)`; JSONB `metadata` |
 
 ### Why separate *membership*, *contact* and *lead* tables?
@@ -98,7 +99,7 @@ Two logins, two jobs:
 
 ## 3b. Row-Level Security design
 
-**Tables with RLS (ENABLE + FORCE):** `companies`, `contacts`, `leads`, `organizations`, `organization_memberships`, `audit_events`.
+**Tables with RLS (ENABLE + FORCE):** `companies`, `contacts`, `leads`, `organizations`, `organization_memberships`, `audit_events`; the nine integration tables (section 3c); `opportunities` (Sprint 4, same four per-command policies as `companies`).
 
 **Tenant context** lives in two *transaction-local* settings, set by the API (`app/db/tenancy.py`) with `set_config(name, value, is_local => true)`:
 
@@ -178,7 +179,7 @@ cd backend
 
 alembic upgrade head                                  # apply all migrations as the OWNER (MIGRATION_DATABASE_URL); safe to repeat
 python -m app.db.provision                            # give revnex_app its password from DATABASE_URL (safe to repeat)
-alembic current                                       # should print: 0006 (head)
+alembic current                                       # should print: 0007 (head)
 alembic history                                       # list all revisions
 alembic check                                         # fails if models changed without a migration
 alembic revision --autogenerate -m "add opportunities"  # generate a new migration from model changes

@@ -144,6 +144,8 @@ The id sent by the client is only a request, never proof. If you are not a membe
 | Assign records to other people | ✅ | ✅ | ✅ | ❌ |
 | Create and update companies | ✅ | ✅ | ✅ | ❌ |
 | Delete companies | ✅ | ✅ | ❌ | ❌ |
+| View opportunities; create them; update those they own or created (`opportunities:read/create/update_own`) | ✅ | ✅ | ✅ | ✅ |
+| Update **any** opportunity; delete opportunities (`opportunities:update_any/delete`) | ✅ | ✅ | ✅ | ❌ |
 | Edit organization settings; invite/suspend/remove members; change roles; read the audit log | ✅ | ✅ | ❌ | ❌ |
 | Grant or remove the **Owner** role (ownership transfer) | ✅ | ❌ | ❌ | ❌ |
 | View integrations, sync history and events (`integrations:read`) | ✅ | ✅ | ✅ | ✅ |
@@ -190,6 +192,7 @@ All are scoped by `X-Organization-ID`.
 | Contacts | `GET`, `POST /contacts` | `GET`, `PATCH`, `DELETE /contacts/{id}` |
 | Leads | `GET`, `POST /leads` | `GET`, `PATCH`, `DELETE /leads/{id}` |
 | Lead conversion | | `POST /leads/{id}/convert` |
+| Opportunities (Sprint 4) | `GET`, `POST /opportunities` | `GET`, `PATCH`, `DELETE /opportunities/{id}` |
 | Dashboard | `GET /dashboard/summary` | |
 
 `PATCH` changes only the fields you send. Sending `null` clears an optional field, but required fields (e.g. `name`) cannot be null.
@@ -204,11 +207,11 @@ GET /api/v1/companies?page=2&page_size=25&q=acme&lifecycle_stage=customer&countr
 { "items": [ { "id": "…", "name": "Acme", "…": "…" } ], "total": 42, "page": 2, "page_size": 25 }
 ```
 
-| | Companies | Contacts | Leads |
-|---|---|---|---|
-| `q` searches | name, domain | full name, email | full name, email, company name |
-| Filters | `industry` (case-insensitive), `country`, `lifecycle_stage` | `company_id`, `owner_user_id`, `lifecycle_stage` | `status`, `source`, `rating`, `owner_user_id`, `company_id` |
-| `sort` values (`-` = descending) | `name` (default), `created_at`, `updated_at` | `last_name` (default), `created_at`, `updated_at` | `-created_at` (default), `created_at`, `updated_at`, `last_name` |
+| | Companies | Contacts | Leads | Opportunities |
+|---|---|---|---|---|
+| `q` searches | name, domain | full name, email | full name, email, company name | name |
+| Filters | `industry` (case-insensitive), `country`, `lifecycle_stage`, `owner_user_id` | `company_id`, `owner_user_id`, `lifecycle_stage` | `status`, `source`, `rating`, `owner_user_id`, `company_id` | `status`, `source`, `company_id`, `contact_id`, `owner_user_id` |
+| `sort` values (`-` = descending) | `name` (default), `created_at`, `updated_at` | `last_name` (default), `created_at`, `updated_at` | `-created_at` (default), `created_at`, `updated_at`, `last_name` | `-created_at` (default), `name`, `created_at`, `updated_at`, `expected_close_date`, `amount` |
 
 `page_size` is 1–100 (default 25). `%` and `_` in `q` are matched literally.
 
@@ -217,7 +220,9 @@ GET /api/v1/companies?page=2&page_size=25&q=acme&lifecycle_stage=customer&countr
 - **Companies:** `domain` is normalized (`https://WWW.Acme.com/about` → `acme.com`) and derived from `website` when omitted. A domain is unique **within an organization** (`409 duplicate_company_domain` with `details.existing_company_id`); many companies may have no domain, and other organizations may use the same domain. `annual_revenue` is an exact decimal sent as a string (`"1250000.50"`) with `annual_revenue_currency` (ISO 4217, default `USD`). Lifecycle: `prospect`, `customer`, `former_customer`.
 - **Contacts:** email is normalized and unique within an organization (`409 duplicate_contact_email`). `company_id` must be a company of the same organization. Lifecycle: `lead`, `prospect`, `customer`, `former_customer`.
 - **Leads:** `source` is one of `website, referral, linkedin, outbound, event, import, other`. `status` is one of `new, contacted, qualified, disqualified, converted`, but `converted` can only be reached through `/convert`. `rating` is one of `hot`, `warm`, `cold`. The owner defaults to the creator; assigning it to someone else needs `records:assign`, and that person must be an active member.
-- **Deleting** a company keeps its contacts and leads but unlinks them. Deleting a contact unlinks its leads. Removing a member unassigns their records.
+- **Companies — account owner (Sprint 4):** optional `owner_user_id`. There is no default (companies created before Sprint 4 have none). Assigning someone else needs `records:assign`; the owner must be an active member of the organization.
+- **Opportunities (Sprint 4):** `name` is required. `status` is the outcome: `open` (default), `won` or `lost`; `stage` is a free-text label (e.g. a CRM pipeline stage) and never decides the outcome. `amount` (exact decimal string, ≥ 0) **requires** `currency` (ISO 4217); amounts in different currencies are never added together. `probability` is 0–100 or `null` (unknown, never guessed). Closing (`won`/`lost`) records today's date as `actual_close_date` unless one is sent; re-opening clears it; an open opportunity cannot have one (`422 invalid_opportunity`). `source` is always `manual` for opportunities created through the API (CRM deals arrive through the sync, Sprint 4A-2). The owner defaults to the creator, with the same rules as leads.
+- **Deleting** a company keeps its contacts, leads and opportunities but unlinks them. Deleting a contact unlinks its leads and opportunities. Removing a member unassigns their records (companies, contacts, leads, opportunities).
 
 ### Lead conversion
 

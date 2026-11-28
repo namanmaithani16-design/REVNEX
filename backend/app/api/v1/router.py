@@ -11,6 +11,7 @@ from app.modules.identity.router import router as auth_router
 from app.modules.integrations.router import router as integrations_router
 from app.modules.integrations.router import webhook_router
 from app.modules.leads.router import router as leads_router
+from app.modules.opportunities.router import router as opportunities_router
 from app.modules.organizations.router import router as organizations_router
 
 
@@ -22,6 +23,7 @@ def build_api_router(settings: Settings) -> APIRouter:
     api_router.include_router(companies_router)
     api_router.include_router(contacts_router)
     api_router.include_router(leads_router)
+    api_router.include_router(opportunities_router)
     api_router.include_router(dashboard_router)
     api_router.include_router(integrations_router)
     api_router.include_router(webhook_router)

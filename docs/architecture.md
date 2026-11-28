@@ -78,7 +78,8 @@ Every future business module follows the same internal shape:
 |---|---|---|
 | `identity`, `organizations`, `audit` | Users, login, sessions, organizations, memberships, roles, tenant isolation, audit trail | 2 ✅ |
 | `companies`, `contacts`, `leads`, `dashboard` | Accounts, people, leads and conversion; live dashboard counts | 2 ✅ |
-| `pipeline` | Opportunities, stages, activities | 4 |
+| `opportunities` | Deals with status (open/won/lost), amount + currency, probability, close dates; manual now, CRM deals in 4A-2 | 4 (4A-1 ✅) |
+| `pipeline` | Pipeline board (Kanban), stage management | later |
 | `integrations`, `ingestion` | HubSpot, Salesforce, Gmail, billing, support connectors and data pipelines | 5 |
 | `customer360`, `intelligence` | Unified timeline, lead scoring | 6 |
 | `agents` | AI research and outreach agents (LangGraph/OpenAI) with human approval | 7 |

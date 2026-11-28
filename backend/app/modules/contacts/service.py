@@ -14,6 +14,7 @@ from app.modules.companies.service import require_company_in_org
 from app.modules.contacts.models import Contact, ContactLifecycleStage
 from app.modules.contacts.schemas import ContactCreate, ContactSort, ContactUpdate
 from app.modules.leads.models import Lead
+from app.modules.opportunities.models import Opportunity
 from app.modules.organizations.dependencies import OrganizationContext
 from app.modules.organizations.permissions import Permission
 from app.modules.organizations.service import check_record_owner
@@ -199,6 +200,15 @@ async def delete_contact(
         .where(Lead.organization_id == ctx.organization_id, Lead.contact_id == contact.id)
         .values(contact_id=None)
     )
+    # Opportunities keep existing; they just lose their contact link.
+    opportunities = await session.execute(
+        update(Opportunity)
+        .where(
+            Opportunity.organization_id == ctx.organization_id,
+            Opportunity.contact_id == contact.id,
+        )
+        .values(contact_id=None)
+    )
     record_event(
         session,
         AuditEventType.CONTACT_DELETED,
@@ -206,7 +216,10 @@ async def delete_contact(
         organization_id=ctx.organization_id,
         resource_type=RESOURCE,
         resource_id=contact.id,
-        metadata={"leads_unlinked": result.rowcount},  # type: ignore[attr-defined]
+        metadata={
+            "leads_unlinked": result.rowcount,  # type: ignore[attr-defined]
+            "opportunities_unlinked": opportunities.rowcount,  # type: ignore[attr-defined]
+        },
     )
     await session.delete(contact)
     await session.commit()

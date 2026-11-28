@@ -1,7 +1,7 @@
 """Tenant isolation: Organization A can never see or touch Organization B's data.
 
 Two independent organizations are created, each with an owner, a company, a
-contact and a lead. User A then tries every kind of cross-tenant access with
+contact, a lead and an opportunity. User A then tries every kind of cross-tenant access with
 B's real record ids. Each attempt must fail, and B's data must be unchanged.
 """
 
@@ -27,6 +27,7 @@ class Tenant:
     company: dict[str, Any]
     contact: dict[str, Any]
     lead: dict[str, Any]
+    opportunity: dict[str, Any]
 
 
 async def _tenant(register: Callable[..., Any], name: str) -> Tenant:
@@ -56,8 +57,26 @@ async def _tenant(register: Callable[..., Any], name: str) -> Tenant:
         },
     )
     assert lead.status_code == 201, lead.text
+    opportunity = await owner.post(
+        "/api/v1/opportunities",
+        json={
+            "name": f"{name} expansion",
+            "company_id": company.json()["id"],
+            "contact_id": contact.json()["id"],
+            "amount": "1000",
+            "currency": "USD",
+        },
+    )
+    assert opportunity.status_code == 201, opportunity.text
     assert owner.organization_id is not None
-    return Tenant(owner, owner.organization_id, company.json(), contact.json(), lead.json())
+    return Tenant(
+        owner,
+        owner.organization_id,
+        company.json(),
+        contact.json(),
+        lead.json(),
+        opportunity.json(),
+    )
 
 
 @pytest.fixture
@@ -67,7 +86,12 @@ async def tenants(register: Callable[..., Any]) -> tuple[Tenant, Tenant]:
 
 async def test_lists_only_show_own_organization(tenants: tuple[Tenant, Tenant]) -> None:
     a, b = tenants
-    for resource, key in (("companies", "company"), ("contacts", "contact"), ("leads", "lead")):
+    for resource, key in (
+        ("companies", "company"),
+        ("contacts", "contact"),
+        ("leads", "lead"),
+        ("opportunities", "opportunity"),
+    ):
         listed = await a.owner.get(f"/api/v1/{resource}")
         assert listed.status_code == 200
         ids = {item["id"] for item in listed.json()["items"]}
@@ -83,7 +107,7 @@ async def test_cannot_use_another_organization_id_in_the_header(
     tenants: tuple[Tenant, Tenant],
 ) -> None:
     a, b = tenants
-    for resource in ("companies", "contacts", "leads", "dashboard/summary"):
+    for resource in ("companies", "contacts", "leads", "opportunities", "dashboard/summary"):
         response = await a.owner.get(f"/api/v1/{resource}", org=b.org)
         # 404, not 403: A cannot even learn that B's organization exists.
         assert response.status_code == 404, resource
@@ -113,6 +137,7 @@ async def test_cannot_read_update_or_delete_known_record_ids(
         "companies": (b.company["id"], {"name": "Hacked"}),
         "contacts": (b.contact["id"], {"first_name": "Hacked"}),
         "leads": (b.lead["id"], {"first_name": "Hacked"}),
+        "opportunities": (b.opportunity["id"], {"name": "Hacked"}),
     }
     for resource, (record_id, change) in targets.items():
         url = f"/api/v1/{resource}/{record_id}"
@@ -168,6 +193,24 @@ async def test_cannot_link_records_to_another_organizations_records(
     )
     assert foreign_owner.status_code == 422
     assert foreign_owner.json()["error"]["details"] == {"field": "owner_user_id"}
+    # Opportunities pointing at B's company / contact / member, created or moved.
+    for field, value in (
+        ("company_id", b.company["id"]),
+        ("contact_id", b.contact["id"]),
+        ("owner_user_id", b.owner.user_id),
+    ):
+        created = await a.owner.post("/api/v1/opportunities", json={"name": "X", field: value})
+        assert created.status_code == 422, field
+        assert created.json()["error"]["details"] == {"field": field}
+        moved = await a.owner.patch(
+            f"/api/v1/opportunities/{a.opportunity['id']}", json={field: value}
+        )
+        assert moved.status_code == 422, field
+    # A company's account owner must be a member of THIS organization too.
+    company_owner = await a.owner.patch(
+        f"/api/v1/companies/{a.company['id']}", json={"owner_user_id": b.owner.user_id}
+    )
+    assert company_owner.status_code == 422
 
 
 async def test_cannot_convert_lead_using_cross_tenant_records(

@@ -15,7 +15,9 @@ from app.modules.companies.models import Company, CompanyLifecycleStage
 from app.modules.companies.schemas import CompanyCreate, CompanySort, CompanyUpdate
 from app.modules.contacts.models import Contact
 from app.modules.leads.models import Lead
+from app.modules.opportunities.models import Opportunity
 from app.modules.organizations.dependencies import OrganizationContext
+from app.modules.organizations.service import check_record_owner
 from app.schemas.common import PageParams, like_pattern, normalize_domain
 
 RESOURCE = "company"
@@ -76,6 +78,9 @@ async def add_company(
 ) -> Company:
     """Create without committing (used by create_company and lead conversion)."""
     repo = CompanyRepository(session, ctx.organization_id)
+    # No default owner: companies created before Sprint 4 had none, and an
+    # account owner is a deliberate choice (assigning others needs permission).
+    await check_record_owner(session, ctx, data.owner_user_id)
     values = data.model_dump()
     if values["domain"] is None and values["website"]:
         values["domain"] = normalize_domain(values["website"])  # derive acme.com from the website
@@ -113,6 +118,7 @@ async def list_companies(
     industry: str | None,
     country: str | None,
     lifecycle_stage: CompanyLifecycleStage | None,
+    owner_user_id: uuid.UUID | None = None,
     sort: CompanySort,
 ) -> tuple[Sequence[Company], int]:
     repo = CompanyRepository(session, ctx.organization_id)
@@ -130,6 +136,8 @@ async def list_companies(
         query = query.where(Company.country == country.strip().upper())
     if lifecycle_stage is not None:
         query = query.where(Company.lifecycle_stage == lifecycle_stage.value)
+    if owner_user_id is not None:
+        query = query.where(Company.owner_user_id == owner_user_id)
     query = apply_sort(
         query,
         sort,
@@ -152,6 +160,8 @@ async def update_company(
         existing = await repo.find_by_domain(new_domain)
         if existing is not None and existing.id != company.id:
             raise _duplicate_domain(existing.id)
+    if "owner_user_id" in changes and changes["owner_user_id"] != company.owner_user_id:
+        await check_record_owner(session, ctx, changes["owner_user_id"])
     changed = [key for key, value in changes.items() if getattr(company, key) != value]
     for key in changed:
         setattr(company, key, changes[key])
@@ -177,9 +187,15 @@ async def delete_company(
     company = await repo.get(company_id, lock=True)
     if company is None:
         raise NotFoundError("Company not found.")
-    # Contacts and leads stay; they are just no longer linked to the company.
+    # Contacts, leads and opportunities stay; they are just no longer linked
+    # to the company.
     unlinked = {}
-    for model, label in ((Contact, "contacts_unlinked"), (Lead, "leads_unlinked")):
+    linked_models: tuple[tuple[type[Contact] | type[Lead] | type[Opportunity], str], ...] = (
+        (Contact, "contacts_unlinked"),
+        (Lead, "leads_unlinked"),
+        (Opportunity, "opportunities_unlinked"),
+    )
+    for model, label in linked_models:
         result = await session.execute(
             update(model)
             .where(model.organization_id == ctx.organization_id, model.company_id == company.id)

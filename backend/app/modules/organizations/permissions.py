@@ -40,6 +40,13 @@ class Permission(StrEnum):
     LEADS_DELETE = "leads:delete"
     LEADS_CONVERT = "leads:convert"
 
+    # Opportunities (Sprint 4): same own/any model as leads.
+    OPPORTUNITIES_READ = "opportunities:read"
+    OPPORTUNITIES_CREATE = "opportunities:create"
+    OPPORTUNITIES_UPDATE_OWN = "opportunities:update_own"
+    OPPORTUNITIES_UPDATE_ANY = "opportunities:update_any"
+    OPPORTUNITIES_DELETE = "opportunities:delete"
+
     # Set a record's owner to someone other than yourself.
     RECORDS_ASSIGN = "records:assign"
 
@@ -62,6 +69,9 @@ _MEMBER = frozenset(
         Permission.LEADS_CREATE,
         Permission.LEADS_UPDATE_OWN,
         Permission.LEADS_CONVERT,
+        Permission.OPPORTUNITIES_READ,
+        Permission.OPPORTUNITIES_CREATE,
+        Permission.OPPORTUNITIES_UPDATE_OWN,
         Permission.INTEGRATIONS_READ,
     }
 )
@@ -72,6 +82,8 @@ _MANAGER = _MEMBER | {
     Permission.CONTACTS_DELETE,
     Permission.LEADS_UPDATE_ANY,
     Permission.LEADS_DELETE,
+    Permission.OPPORTUNITIES_UPDATE_ANY,
+    Permission.OPPORTUNITIES_DELETE,
     Permission.RECORDS_ASSIGN,
     Permission.INTEGRATIONS_SYNC,
 }

@@ -42,6 +42,7 @@ async def list_companies(
     industry: Annotated[str | None, Query(max_length=100)] = None,
     country: Annotated[str | None, Query(min_length=2, max_length=2)] = None,
     lifecycle_stage: CompanyLifecycleStage | None = None,
+    owner_user_id: uuid.UUID | None = None,
     sort: CompanySort = "name",
 ) -> Page[CompanyRead]:
     items, total = await service.list_companies(
@@ -52,6 +53,7 @@ async def list_companies(
         industry=industry,
         country=country,
         lifecycle_stage=lifecycle_stage,
+        owner_user_id=owner_user_id,
         sort=sort,
     )
     return Page(

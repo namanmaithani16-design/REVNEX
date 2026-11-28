@@ -45,6 +45,8 @@ class _CompanyFields(BaseModel):
     city: Text100 = None
     description: Text5000 = None
     linkedin_url: OptionalUrl = None
+    # Account owner (Sprint 4): an active member of this organization, or null.
+    owner_user_id: uuid.UUID | None = None
 
     _linkedin = field_validator("linkedin_url")(_check_linkedin)
 
@@ -91,6 +93,7 @@ class CompanyRead(ReadModel):
     description: str | None
     linkedin_url: str | None
     lifecycle_stage: CompanyLifecycleStage
+    owner_user_id: uuid.UUID | None
     created_by_user_id: uuid.UUID | None
     created_at: datetime
     updated_at: datetime
