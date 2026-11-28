@@ -139,6 +139,9 @@ class IntegrationProvider(ABC):
     description: str
     uses_pkce: bool = False
     supports_webhooks: bool = False
+    # Per-connection secret inbound URL (Salesforce Outbound Messages); HubSpot
+    # webhooks are configured once per app instead.
+    supports_webhook_endpoint: bool = False
 
     def __init__(self, http: httpx.AsyncClient) -> None:
         self.http = http

@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from app.core.config import Settings
+from app.core.middleware import loggable_path
 from app.modules.integrations.crypto import (
     CredentialCipher,
     DecryptionError,
@@ -30,13 +31,23 @@ from app.modules.integrations.providers.base import (
 from app.modules.integrations.providers.hubspot import HubSpotProvider
 from app.modules.integrations.providers.salesforce import SalesforceProvider
 from app.modules.integrations.webhooks import (
+    MAX_SALESFORCE_NOTIFICATIONS,
+    SALESFORCE_ACK,
     WebhookRejectedError,
     hubspot_signature,
     parse_hubspot_events,
+    parse_salesforce_outbound,
+    same_salesforce_id,
     verify_hubspot_request,
 )
 from tests.conftest import TEST_JWT_SECRET, make_settings
-from tests.fake_crm import SF_INSTANCE, Failure, FakeCRM, sf_stamp
+from tests.fake_crm import (
+    SF_INSTANCE,
+    Failure,
+    FakeCRM,
+    salesforce_outbound_message,
+    sf_stamp,
+)
 
 KEY_1 = generate_key()
 KEY_2 = generate_key()
@@ -146,6 +157,23 @@ def test_config_rejects_unsafe_integration_settings() -> None:
         )
     with pytest.raises(ValueError, match="SALESFORCE_LOGIN_URL"):
         make_settings(salesforce_login_url="https://evil.example.com")
+    production_like = {
+        "environment": "staging",
+        "jwt_secret_key": "x" * 40,
+        "auth_cookie_secure": True,
+        "email_backend": "disabled",
+        "password_hash_time_cost": 3,
+        "password_hash_memory_kib": 65536,
+    }
+    with pytest.raises(ValueError, match="SALESFORCE_WEBHOOK_BASE_URL must use https"):
+        make_settings(
+            **production_like,
+            salesforce_webhook_base_url="http://api.example.com/api/v1/webhooks/salesforce",
+        )
+    with pytest.raises(ValueError, match="query or fragment"):
+        make_settings(
+            salesforce_webhook_base_url="https://api.example.com/api/v1/webhooks/salesforce?x=1"
+        )
     settings = integration_settings()
     assert str(settings.oauth_redirect_url) == "http://localhost:5173/integrations/oauth/callback"
 
@@ -564,3 +592,102 @@ def test_backoff_is_exponential_bounded_and_respects_retry_after() -> None:
     assert 10 <= first <= 20 and 40 <= third <= 50
     assert backoff_seconds(settings, 20, None) <= 110
     assert backoff_seconds(settings, 1, 500) == 500
+
+
+# --- Salesforce Outbound Messages (synthetic messages, no live org) ---------------------
+
+ORG_18 = "00D000000000001EAA"
+ACCOUNT_ID = "001000000000001AAA"
+CONTACT_ID = "003000000000001AAA"
+
+
+def test_salesforce_outbound_message_is_parsed_into_change_signals() -> None:
+    body = salesforce_outbound_message(
+        ORG_18,
+        [
+            ("04l000000000001AAA", "Account", ACCOUNT_ID, {"Name": "Initech"}),
+            ("04l000000000002AAA", "Contact", CONTACT_ID, {"Email": "p@initech.com"}),
+            ("04l000000000003AAA", "Invoice__c", "a01000000000001AAA", {}),
+        ],
+        session_id="00D000000000001!SECRET-SESSION",
+    )
+    message = parse_salesforce_outbound(body)
+    assert message.organization_id == ORG_18
+    assert [(e.event_id, e.object_type, e.subscription_type) for e in message.events] == [
+        ("04l000000000001AAA", SyncObjectType.COMPANY, "outbound.Account"),
+        ("04l000000000002AAA", SyncObjectType.CONTACT, "outbound.Contact"),
+        ("04l000000000003AAA", None, "outbound.Invoice__c"),  # not synced: ignored later
+    ]
+    # Nothing from the message body except identifiers is kept: no session id,
+    # no field values (the hash covers ids only).
+    assert "SECRET-SESSION" not in repr(message)
+    assert "initech" not in repr(message).lower()
+    changed_name = salesforce_outbound_message(
+        ORG_18, [("04l000000000001AAA", "Account", ACCOUNT_ID, {"Name": "Other name"})]
+    )
+    assert (
+        parse_salesforce_outbound(changed_name).events[0].payload_hash
+        == message.events[0].payload_hash
+    )
+    assert "<Ack>true</Ack>" in SALESFORCE_ACK
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        (b"not xml", "well-formed"),
+        (
+            b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "aaaa">]><x>&a;</x>',
+            "DTD or entity",
+        ),
+        (b"<x/>", "SOAP envelope"),
+        (
+            b'<e:Envelope xmlns:e="http://schemas.xmlsoap.org/soap/envelope/"><e:Body>'
+            b"<notifications/></e:Body></e:Envelope>",  # no Salesforce namespace
+            "notifications element",
+        ),
+    ],
+)
+def test_salesforce_outbound_rejects_bad_documents(body: bytes, reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
+        parse_salesforce_outbound(body)
+
+
+def test_salesforce_outbound_validates_ids_and_limits() -> None:
+    def build(org: str, notes: list[tuple[str, str, str, dict[str, str]]]) -> bytes:
+        return salesforce_outbound_message(org, notes)
+
+    note = ("04l000000000001AAA", "Account", ACCOUNT_ID, {})
+    with pytest.raises(ValueError, match="OrganizationId"):
+        parse_salesforce_outbound(build("not-an-org-id", [note]))
+    with pytest.raises(ValueError, match="1-100"):
+        parse_salesforce_outbound(build(ORG_18, []))
+    too_many = [
+        (f"04l{i:012d}AAA", "Account", ACCOUNT_ID, {})
+        for i in range(MAX_SALESFORCE_NOTIFICATIONS + 1)
+    ]
+    with pytest.raises(ValueError, match="1-100"):
+        parse_salesforce_outbound(build(ORG_18, too_many))
+    with pytest.raises(ValueError, match="valid Id"):
+        parse_salesforce_outbound(build(ORG_18, [("bad id!", "Account", ACCOUNT_ID, {})]))
+    with pytest.raises(ValueError, match="type or Id"):
+        parse_salesforce_outbound(build(ORG_18, [("04l000000000001AAA", "Account", "x", {})]))
+    # 15-character ids are valid too.
+    assert parse_salesforce_outbound(build(ORG_18[:15], [note])).organization_id == ORG_18[:15]
+
+
+def test_salesforce_ids_compare_on_their_15_character_form() -> None:
+    assert same_salesforce_id(ORG_18, ORG_18[:15])
+    assert same_salesforce_id(ORG_18[:15], ORG_18)
+    assert not same_salesforce_id(ORG_18, "00D000000000002EAA")
+    assert not same_salesforce_id(ORG_18.lower(), ORG_18)  # ids are case-sensitive
+    assert not same_salesforce_id("", ORG_18)
+
+
+def test_request_log_paths_never_contain_endpoint_secrets() -> None:
+    secret = "A" * 43
+    assert loggable_path(f"/api/v1/webhooks/salesforce/{secret}") == (
+        "/api/v1/webhooks/salesforce/[redacted]"
+    )
+    assert loggable_path("/api/v1/webhooks/hubspot") == "/api/v1/webhooks/hubspot"
+    assert loggable_path("/api/v1/companies") == "/api/v1/companies"

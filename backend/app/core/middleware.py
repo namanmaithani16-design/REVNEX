@@ -16,6 +16,13 @@ logger = logging.getLogger("revnex.request")
 REQUEST_ID_HEADER = "X-Request-ID"
 # Accept a caller-supplied ID only if it is short and harmless to log.
 _VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# Paths whose last segment is a secret (Salesforce Outbound Message endpoint
+# URLs embed a per-connection secret): never write that segment to logs.
+_SECRET_PATH = re.compile(r"^(?P<prefix>.*/webhooks/salesforce/)[^/]+")
+
+
+def loggable_path(path: str) -> str:
+    return _SECRET_PATH.sub(r"\g<prefix>[redacted]", path)
 
 
 class RequestContextMiddleware:
@@ -52,7 +59,8 @@ class RequestContextMiddleware:
             # *outside* this middleware, losing the request ID header. We log
             # the full traceback server-side and return a generic body.
             logger.exception(
-                "Unhandled exception", extra={"method": scope["method"], "path": scope["path"]}
+                "Unhandled exception",
+                extra={"method": scope["method"], "path": loggable_path(scope["path"])},
             )
             if response_started:
                 raise
@@ -63,7 +71,8 @@ class RequestContextMiddleware:
                 "request completed",
                 extra={
                     "method": scope["method"],
-                    "path": scope["path"],  # path only: query strings may carry tokens
+                    # Path only (query strings may carry tokens), secrets redacted.
+                    "path": loggable_path(scope["path"]),
                     "status_code": status_code,
                     "duration_ms": round((time.perf_counter() - started) * 1000, 2),
                 },

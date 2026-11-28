@@ -167,6 +167,10 @@ class Settings(BaseSettings):
     # a My Domain URL https://<name>.my.salesforce.com
     salesforce_login_url: AnyHttpUrl = AnyHttpUrl("https://login.salesforce.com")
     salesforce_api_version: str = Field(default="v66.0", pattern=r"^v\d{2,3}\.0$")
+    # Public HTTPS URL at which Salesforce reaches
+    # /api/v1/webhooks/salesforce (Outbound Messages). REVNEX appends a
+    # per-connection secret to it. Empty = Salesforce change notifications off.
+    salesforce_webhook_base_url: AnyHttpUrl | None = None
 
     # --- Background sync worker (python -m app.worker) -------------------------
     sync_page_size: int = Field(default=100, ge=1, le=200)
@@ -185,6 +189,7 @@ class Settings(BaseSettings):
     @field_validator(
         "integration_oauth_redirect_url",
         "hubspot_webhook_target_url",
+        "salesforce_webhook_base_url",
         "integration_encryption_active_key",
         "hubspot_client_id",
         "salesforce_client_id",
@@ -300,6 +305,11 @@ class Settings(BaseSettings):
             self.hubspot_webhook_target_url.scheme != "https" and not local
         ):
             raise ValueError("HUBSPOT_WEBHOOK_TARGET_URL must use https.")
+        if self.salesforce_webhook_base_url is not None:
+            if self.salesforce_webhook_base_url.scheme != "https" and not local:
+                raise ValueError("SALESFORCE_WEBHOOK_BASE_URL must use https.")
+            if self.salesforce_webhook_base_url.query or self.salesforce_webhook_base_url.fragment:
+                raise ValueError("SALESFORCE_WEBHOOK_BASE_URL must not have a query or fragment.")
 
     @property
     def oauth_redirect_url(self) -> AnyHttpUrl:

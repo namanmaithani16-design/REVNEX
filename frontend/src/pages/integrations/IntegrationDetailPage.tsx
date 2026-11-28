@@ -38,6 +38,7 @@ import {
   updateConnection,
 } from '../../services/integrationService'
 import type { ExternalRecordItem, IntegrationConnection, Page, SyncJob, SyncType } from '../../types/api'
+import { ChangeNotificationsPanel } from './ChangeNotificationsPanel'
 import { ProviderTile } from './IntegrationsPage'
 
 const POLL_MS = 3000
@@ -416,6 +417,16 @@ export function IntegrationDetailPage() {
           )}
         </Panel>
       </div>
+
+      {connection.supports_webhook_endpoint && (
+        <div className="mt-6">
+          <ChangeNotificationsPanel
+            connection={connection}
+            canManage={can('integrations:manage')}
+            onChanged={refresh}
+          />
+        </div>
+      )}
 
       <section className="mt-8 space-y-3">
         <h2 className="text-lg font-semibold text-white">Sync history</h2>

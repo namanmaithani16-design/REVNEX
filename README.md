@@ -20,7 +20,7 @@ First Touch → Lead → Qualification → Opportunity → Customer → Onboardi
 | **Organizations** | Many organizations per user, organization switcher, invitations, Owner/Admin/Manager/Member roles, suspension, ownership transfer, last-owner protection |
 | **Tenant isolation** | Every request checks your membership; every query is scoped to the organization; PostgreSQL composite foreign keys reject cross-organization links; **PostgreSQL Row-Level Security** hides other organizations' rows from the API's restricted database role |
 | **Sessions** | See and sign out your devices; throttling after repeated failed sign-ins; cleanup command for expired sessions and tokens |
-| **Integrations** | Connect HubSpot or Salesforce (OAuth; tokens encrypted with AES-256-GCM); background worker imports companies, contacts, leads and deals without overwriting REVNEX edits; sync history, retries, scheduled syncs, verified HubSpot webhooks. Verified against **mocked** providers; see [docs/integrations.md](docs/integrations.md) to connect real accounts |
+| **Integrations** | Connect HubSpot or Salesforce (OAuth; tokens encrypted with AES-256-GCM); background worker imports companies, contacts, leads and deals without overwriting REVNEX edits; sync history, retries, scheduled syncs, verified HubSpot webhooks and Salesforce change notifications (Outbound Messages to a per-connection secret URL). Verified against **mocked** providers; see [docs/integrations.md](docs/integrations.md) to connect real accounts |
 | **CRM** | Companies, contacts and leads with search, filters, sorting, pagination; duplicate detection by domain/email; transactional lead → contact (+ company) conversion |
 
 ---

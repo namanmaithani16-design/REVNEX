@@ -15,6 +15,7 @@ import type {
   SyncJob,
   SyncRequestResult,
   SyncType,
+  WebhookEndpointCreated,
 } from '../types/api'
 import { apiClient, requestOptions } from './apiClient'
 
@@ -68,6 +69,21 @@ export async function updateConnection(
 
 export async function disconnect(id: string): Promise<void> {
   await apiClient.delete(`/integrations/${encodeURIComponent(id)}`)
+}
+
+/**
+ * Create (or rotate) the Salesforce change-notification URL. The URL contains
+ * a secret and is returned only this once: callers show it, never store it.
+ */
+export async function createWebhookEndpoint(id: string): Promise<WebhookEndpointCreated> {
+  const { data } = await apiClient.post<WebhookEndpointCreated>(
+    `/integrations/${encodeURIComponent(id)}/webhook-endpoint`,
+  )
+  return data
+}
+
+export async function disableWebhookEndpoint(id: string): Promise<void> {
+  await apiClient.delete(`/integrations/${encodeURIComponent(id)}/webhook-endpoint`)
 }
 
 export async function testConnection(id: string): Promise<ConnectionTestResult> {

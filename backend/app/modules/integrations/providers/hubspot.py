@@ -4,12 +4,14 @@ Endpoints used (HubSpot developer docs, checked 2026-11):
 
 * Authorize:   https://app.hubspot.com/oauth/authorize
                (client_id, redirect_uri, scope [space-separated], state)
-* Token:       POST https://api.hubapi.com/oauth/2026-03/token   (form-encoded;
-               grant_type=authorization_code | refresh_token). The v1 endpoint
-               is deprecated (removal announced for 2027-02-16).
-* Introspect:  POST https://api.hubapi.com/oauth/2026-03/token/introspect
+* Token:       POST https://api.hubapi.com/oauth/2026-09/token   (form-encoded;
+               grant_type=authorization_code | refresh_token). Version 2026-09
+               is HubSpot's current OAuth API (re-checked 2026-11-28; same
+               parameters as 2026-03). The v1 endpoint is deprecated
+               (removal announced for 2027-02-16).
+* Introspect:  POST https://api.hubapi.com/oauth/2026-09/token/introspect
                -> hub_id, hub_domain, scopes of the access token
-* Revoke:      POST https://api.hubapi.com/oauth/2026-03/token/revoke
+* Revoke:      POST https://api.hubapi.com/oauth/2026-09/token/revoke
 * Full sync:   GET  /crm/v3/objects/{companies|contacts|deals}
                ?limit&after&properties  (paging.next.after)
 * Incremental: POST /crm/v3/objects/{type}/search, filter + sort on the
@@ -52,9 +54,9 @@ from app.modules.integrations.providers.base import (
     retry_after_seconds,
 )
 
-TOKEN_PATH = "/oauth/2026-03/token"  # noqa: S105 - a URL path, not a secret
-INTROSPECT_PATH = "/oauth/2026-03/token/introspect"
-REVOKE_PATH = "/oauth/2026-03/token/revoke"
+TOKEN_PATH = "/oauth/2026-09/token"  # noqa: S105 - a URL path, not a secret
+INTROSPECT_PATH = "/oauth/2026-09/token/introspect"
+REVOKE_PATH = "/oauth/2026-09/token/revoke"
 SEARCH_RESULT_CAP = 10_000
 LIST_PAGE_MAX = 100
 SEARCH_PAGE_MAX = 200

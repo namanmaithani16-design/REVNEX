@@ -273,10 +273,12 @@ All under `/api/v1/integrations`, organization-scoped (`X-Organization-ID`). **N
 | `GET /integrations/{id}/events` | read | Integration timeline |
 | `GET /integrations/{id}/objects` | read | Supported object types, linked-record counts, cursors |
 | `GET /integrations/{id}/external-records?object_type=deal` | read | Staged deals / opportunities |
+| `POST /integrations/{id}/webhook-endpoint` | manage | Salesforce only: create or rotate the change-notification URL → `201 {url, created_at, replaced_previous}`. The URL contains a secret and is returned **only here, once** (`Cache-Control: no-store`); the connection view shows just `webhook_endpoint_configured` / `webhook_endpoint_created_at`. `409` for HubSpot (app-level webhooks), `503` without `SALESFORCE_WEBHOOK_BASE_URL` |
+| `DELETE /integrations/{id}/webhook-endpoint` | manage | Disable the URL → `204` (idempotent). Disconnecting also disables it |
 | `POST /webhooks/hubspot` | *signature* | HubSpot v3-signed change notifications → `{accepted, duplicates, unrouted}`; `401` if unsigned/stale |
-| `POST /webhooks/salesforce` | — | `501`: Salesforce callbacks cannot be verified (see integrations.md) |
+| `POST /webhooks/salesforce/{secret}` | *secret URL* | Salesforce Outbound Message (SOAP, `text/xml`) → `200` SOAP `<Ack>true</Ack>` (duplicates too); `401` unknown/disabled URL or other Salesforce org; `400` not a valid Outbound Message; `413` over 1 MB |
 
-Integration error codes: `integration_not_configured` (503), `provider_error` / `provider_authorization_failed` / `provider_rate_limited` (502), `invalid_oauth_state` (400), `unsupported_object_type` (400), `integration_disconnected` / `integration_reauth_required` / `sync_job_finished` (409), `invalid_signature` (401), `webhook_not_supported` (501).
+Integration error codes: `integration_not_configured` (503), `provider_error` / `provider_authorization_failed` / `provider_rate_limited` (502), `invalid_oauth_state` (400), `unsupported_object_type` (400), `integration_disconnected` / `integration_reauth_required` / `sync_job_finished` / `webhook_endpoint_not_supported` (409), `invalid_signature` / `invalid_webhook_endpoint` (401), `malformed_webhook` (400), `payload_too_large` (413).
 
 ## 6. System endpoints
 

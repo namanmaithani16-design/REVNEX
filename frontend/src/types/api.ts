@@ -311,6 +311,17 @@ export interface IntegrationConnection {
   records_synced: number
   active_jobs: number
   latest_job: SyncJob | null
+  /** Salesforce: per-connection change-notification URL (never returned here). */
+  supports_webhook_endpoint: boolean
+  webhook_endpoint_configured: boolean
+  webhook_endpoint_created_at: string | null
+}
+
+/** Returned once when the notification URL is created/rotated; not stored by the UI. */
+export interface WebhookEndpointCreated {
+  url: string
+  created_at: string
+  replaced_previous: boolean
 }
 
 export interface IntegrationEventItem {

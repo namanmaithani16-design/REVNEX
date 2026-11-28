@@ -117,6 +117,9 @@ class IntegrationConnection(OrganizationScopedMixin, TimestampMixin, Base):
             name="sync_interval_valid",
         ),
         Index(None, "provider", "external_account_id"),
+        # Deliberately GLOBAL (like refresh-token hashes): the hash of a random
+        # endpoint secret must identify exactly one connection.
+        UniqueConstraint("webhook_secret_hash", name="uq_integration_connections_webhook_secret"),
     )
 
     provider: Mapped[str] = mapped_column(String(50))
@@ -142,6 +145,11 @@ class IntegrationConnection(OrganizationScopedMixin, TimestampMixin, Base):
     # Scheduled sync: NULL = manual only.
     sync_interval_minutes: Mapped[int | None] = mapped_column(Integer)
     last_scheduled_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Inbound change-notification endpoint (Salesforce Outbound Messages):
+    # SHA-256 of the random secret in the endpoint URL. The secret itself is
+    # shown once and never stored. NULL = endpoint disabled.
+    webhook_secret_hash: Mapped[str | None] = mapped_column(String(64))
+    webhook_secret_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class IntegrationCredential(OrganizationScopedMixin, Base):

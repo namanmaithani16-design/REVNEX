@@ -108,8 +108,22 @@ jobs:
                   "SELECT relname FROM pg_class WHERE relname = ANY($1::text[]) "
                   "AND NOT (relrowsecurity AND relforcerowsecurity)",
                   ["companies", "contacts", "leads", "organizations",
-                   "organization_memberships", "audit_events"])
+                   "organization_memberships", "audit_events",
+                   # Sprint 3 integration tables
+                   "integration_connections", "integration_credentials",
+                   "integration_oauth_states", "sync_jobs", "sync_cursors",
+                   "external_record_mappings", "external_objects",
+                   "integration_events", "webhook_events"])
               assert not unforced, unforced
+              missing = await conn.fetchval(
+                  "SELECT 15 - count(*) FROM pg_class WHERE relname = ANY($1::text[])",
+                  ["companies", "contacts", "leads", "organizations",
+                   "organization_memberships", "audit_events",
+                   "integration_connections", "integration_credentials",
+                   "integration_oauth_states", "sync_jobs", "sync_cursors",
+                   "external_record_mappings", "external_objects",
+                   "integration_events", "webhook_events"])
+              assert missing == 0, f"{missing} expected tables do not exist"
               await conn.close()
           asyncio.run(main())
           EOF

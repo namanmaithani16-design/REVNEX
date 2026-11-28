@@ -31,6 +31,8 @@ vi.mock('../../services/integrationService', async (importOriginal) => {
     testConnection: vi.fn(),
     cancelSyncJob: vi.fn(),
     updateConnection: vi.fn(),
+    createWebhookEndpoint: vi.fn(),
+    disableWebhookEndpoint: vi.fn(),
   }
 })
 vi.mock('../../lib/browser', () => ({ redirectTo: vi.fn() }))
@@ -109,6 +111,9 @@ function connection(overrides: Partial<IntegrationConnection> = {}): Integration
     records_synced: 12,
     active_jobs: 0,
     latest_job: job(),
+    supports_webhook_endpoint: false,
+    webhook_endpoint_configured: false,
+    webhook_endpoint_created_at: null,
     ...overrides,
   }
 }
@@ -329,6 +334,75 @@ describe('IntegrationDetailPage', () => {
     renderDetail()
     expect(await screen.findByText(/no longer accepts REVNEX's access/)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /sync changes/i })).not.toBeInTheDocument()
+  })
+
+  it('has no change-notification panel for app-level webhooks (HubSpot)', async () => {
+    renderDetail()
+    expect(await screen.findByRole('heading', { name: 'Main HubSpot' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Change notifications' })).not.toBeInTheDocument()
+  })
+
+  it('creates a Salesforce notification URL and shows it only once', async () => {
+    const user = userEvent.setup()
+    const salesforce = connection({
+      provider: 'salesforce',
+      provider_name: 'Salesforce',
+      connection_name: 'Main Salesforce',
+      supports_webhook_endpoint: true,
+    })
+    vi.mocked(service.getConnection).mockResolvedValue(salesforce)
+    vi.mocked(service.createWebhookEndpoint).mockResolvedValue({
+      url: 'https://api.example.com/api/v1/webhooks/salesforce/secret-part',
+      created_at: '2026-11-28T11:00:00Z',
+      replaced_previous: false,
+    })
+    renderDetail()
+    expect(await screen.findByRole('heading', { name: 'Change notifications' })).toBeInTheDocument()
+    expect(screen.getByText('Off')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Create notification URL' }))
+    expect(service.createWebhookEndpoint).toHaveBeenCalledWith('conn-1')
+    expect(await screen.findByLabelText('Endpoint URL')).toHaveValue(
+      'https://api.example.com/api/v1/webhooks/salesforce/secret-part',
+    )
+    expect(screen.getByText(/will not be shown again/)).toBeInTheDocument()
+    // The secret URL is never written to browser storage.
+    for (const storage of [window.sessionStorage, window.localStorage]) {
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i) ?? ''
+        expect(`${key}=${storage.getItem(key) ?? ''}`).not.toContain('secret-part')
+      }
+    }
+  })
+
+  it('turns notifications off only after confirmation', async () => {
+    const user = userEvent.setup()
+    vi.mocked(service.getConnection).mockResolvedValue(
+      connection({
+        provider: 'salesforce',
+        provider_name: 'Salesforce',
+        supports_webhook_endpoint: true,
+        webhook_endpoint_configured: true,
+        webhook_endpoint_created_at: '2026-11-28T11:00:00Z',
+      }),
+    )
+    vi.mocked(service.disableWebhookEndpoint).mockResolvedValue()
+    renderDetail()
+    expect(await screen.findByText('URL active')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Replace URL' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Turn off' }))
+    expect(service.disableWebhookEndpoint).not.toHaveBeenCalled()
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Turn off' }))
+    expect(service.disableWebhookEndpoint).toHaveBeenCalledWith('conn-1')
+  })
+
+  it('members see the notification status but cannot change it', async () => {
+    vi.mocked(service.getConnection).mockResolvedValue(
+      connection({ provider: 'salesforce', supports_webhook_endpoint: true, webhook_endpoint_configured: true }),
+    )
+    renderDetail(['integrations:read'])
+    expect(await screen.findByText('URL active')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Replace URL' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Turn off' })).not.toBeInTheDocument()
   })
 
   it('shows an error state when the connection cannot be loaded', async () => {

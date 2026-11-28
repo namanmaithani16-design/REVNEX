@@ -159,6 +159,8 @@ python -m app.worker                      # background worker (another terminal;
 ```
 Without HubSpot/Salesforce app credentials the Data & Integrations page honestly shows **Setup required**.
 
+**Testing integrations locally.** Everything runs against mocked CRMs: `tests/fake_crm.py` imitates the HubSpot and Salesforce APIs (OAuth, PKCE, paging, rate limits, errors) and builds synthetic Salesforce Outbound Messages (`salesforce_outbound_message`). Run `pytest tests/test_integrations_unit.py` (no database) and `pytest tests/integration/test_integrations.py` (needs the test database and Redis, section 6). Webhooks need a **public HTTPS** URL, so a real HubSpot webhook or Salesforce Outbound Message cannot reach `localhost`; use a tunnel and set `HUBSPOT_WEBHOOK_TARGET_URL` / `SALESFORCE_WEBHOOK_BASE_URL` to the tunnel URL (see [integrations.md](integrations.md) sections 5, 6a and 9).
+
 **Session cleanup** (expired sessions and tokens; schedule it hourly, see [architecture.md](architecture.md#sessions-devices-and-cleanup-sprint-25)):
 ```powershell
 python -m app.modules.identity.cleanup   # prints how many rows were deleted; safe to repeat

@@ -126,13 +126,13 @@ The helper functions turn "not set" and `''` into `NULL`, and anything that is n
 
 **Evidence:** `tests/integration/test_rls.py` (25 tests, run as `revnex_app` with raw SQL that bypasses every application filter), plus the whole integration suite, which runs the API under RLS.
 
-## 3c. Integration tables (Sprint 3, migrations 0004 + 0005)
+## 3c. Integration tables (Sprint 3, migrations 0004–0006)
 
 All nine are organization-owned, have **forced RLS** with per-command policies, and link to their connection with a composite foreign key `(organization_id, integration_connection_id) → integration_connections(organization_id, id)` (ON DELETE CASCADE). Like every business table, their unique keys **start with `organization_id`** (migration 0005; "connection" below means `organization_id, integration_connection_id`). The one deliberate exception is `integration_oauth_states.state_hash`, which is globally unique like the refresh/reset token hashes: a random secret's hash must identify exactly one pending flow in the whole system.
 
 | Table | Purpose | Notable constraints / privileges for `revnex_app` |
 |---|---|---|
-| `integration_connections` | One org's link to one external account | unique (org, provider, external_account_id): reconnecting reuses it; no DELETE |
+| `integration_connections` | One org's link to one external account; for Salesforce also the SHA-256 **hash** of its change-notification URL secret (`webhook_secret_hash`, migration 0006) | unique (org, provider, external_account_id): reconnecting reuses it; `webhook_secret_hash` globally unique (like token hashes); no DELETE |
 | `integration_credentials` | **AES-256-GCM ciphertext** of access/refresh tokens, expiry, key version | unique per connection; never returned by the API |
 | `integration_oauth_states` | Pending "Connect" clicks: state **hash**, encrypted PKCE verifier, expiry, used_at | RLS also requires `user_id = current user` |
 | `sync_jobs` | Durable job state, counters, attempts, back-off (`run_after`), heartbeat | partial unique index: one pending/running job per connection + object type |
@@ -142,12 +142,13 @@ All nine are organization-owned, have **forced RLS** with per-command policies, 
 | `integration_events` | Integration timeline | SELECT + INSERT only (append-only) |
 | `webhook_events` | Verified webhook events (SHA-256 of the event, no payload) | unique (connection, external event id): replay protection |
 
-**Cross-tenant lookups (the only two).** Some questions span organizations by nature: "which connection does HubSpot portal 12345 belong to?" (webhooks) and "which jobs are due / stuck?" (the worker's sweeper). They are answered by two `SECURITY DEFINER` functions that return **identifiers only**:
+**Cross-tenant lookups (the only three).** Some questions span organizations by nature: "which connection does HubSpot portal 12345 belong to?" and "which connection owns this Salesforce notification URL?" (webhooks), and "which jobs are due / stuck?" (the worker's sweeper). They are answered by three `SECURITY DEFINER` functions that return **identifiers only**:
 
 * `revnex_route_webhook(provider, external_account_id) → (connection_id, organization_id)` for active connections;
-* `revnex_integration_due_work(stale_before, now) → (kind, record_id, organization_id)` (due jobs, stale running jobs, scheduled connections, unqueued webhook events; max 500 each).
+* `revnex_integration_due_work(stale_before, now) → (kind, record_id, organization_id)` (due jobs, stale running jobs, scheduled connections, unqueued webhook events; max 500 each);
+* `revnex_route_salesforce_webhook(secret_hash) → (connection_id, organization_id, external_account_id)` for active Salesforce connections whose notification URL is enabled (migration 0006). The caller must already hold the secret; the Salesforce org id is returned so the message's `OrganizationId` can be checked.
 
-Every actual read or write then happens in a session for that one organization, under RLS. Both functions have a fixed `search_path`, `EXECUTE` revoked from `PUBLIC` and granted only to `revnex_app`. The migration owner gets SELECT-only policies on the three tables they read, so they also work with a non-superuser owner.
+Every actual read or write then happens in a session for that one organization, under RLS. All three functions have a fixed `search_path`, `EXECUTE` revoked from `PUBLIC` and granted only to `revnex_app`. The migration owner gets SELECT-only policies on the three tables they read, so they also work with a non-superuser owner.
 
 ## 4. Conventions
 
@@ -177,7 +178,7 @@ cd backend
 
 alembic upgrade head                                  # apply all migrations as the OWNER (MIGRATION_DATABASE_URL); safe to repeat
 python -m app.db.provision                            # give revnex_app its password from DATABASE_URL (safe to repeat)
-alembic current                                       # should print: 0005 (head)
+alembic current                                       # should print: 0006 (head)
 alembic history                                       # list all revisions
 alembic check                                         # fails if models changed without a migration
 alembic revision --autogenerate -m "add opportunities"  # generate a new migration from model changes

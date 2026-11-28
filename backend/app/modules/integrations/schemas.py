@@ -100,6 +100,11 @@ class ConnectionRead(ReadModel):
     records_synced: int = Field(description="REVNEX records currently linked to this connection")
     active_jobs: int
     latest_job: SyncJobRead | None
+    # Inbound change-notification endpoint (Salesforce). The secret URL is
+    # never returned here, only whether one is active.
+    supports_webhook_endpoint: bool = False
+    webhook_endpoint_configured: bool = False
+    webhook_endpoint_created_at: datetime | None = None
 
 
 class ConnectionUpdate(BaseModel):
@@ -154,6 +159,15 @@ class ExternalObjectRead(ReadModel):
     data: dict[str, Any]
     external_updated_at: datetime | None
     last_synced_at: datetime
+
+
+class WebhookEndpointCreated(BaseModel):
+    """Returned ONCE when the endpoint is created or rotated: REVNEX keeps
+    only a hash of the secret, so it cannot show this URL again."""
+
+    url: str
+    created_at: datetime
+    replaced_previous: bool
 
 
 class WebhookAck(BaseModel):

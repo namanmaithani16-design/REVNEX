@@ -220,7 +220,9 @@ class SalesforceProvider(IntegrationProvider):
     display_name = "Salesforce"
     description = "Import accounts, contacts, leads and opportunities from Salesforce."
     uses_pkce = True
-    supports_webhooks = False  # see docs/integrations.md (no signed webhooks)
+    # Outbound Messages to a per-connection secret URL (see webhooks.py).
+    supports_webhooks = True
+    supports_webhook_endpoint = True
 
     def __init__(self, http: httpx.AsyncClient, settings: Settings) -> None:
         super().__init__(http)

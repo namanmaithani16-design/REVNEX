@@ -14,11 +14,29 @@ organizations. Each event is then stored per connection (unique per event
 id -> a replayed or duplicated event is ignored) and processed by the worker,
 which turns it into a coalesced incremental sync of that object type.
 
-Salesforce: Salesforce does not send HMAC-signed webhooks for record changes
-(its Outbound Messages are unsigned SOAP calls; Change Data Capture uses the
-Pub/Sub API, a long-lived gRPC subscription). REVNEX therefore does NOT
-accept Salesforce webhooks; Salesforce changes arrive through scheduled or
-manual incremental syncs. See docs/integrations.md.
+Salesforce (Outbound Messages, sent by a Flow / workflow rule as a SOAP 1.1
+POST). They carry no signature, so REVNEX does not rely on the message to
+authenticate itself. Instead:
+
+* **Secret endpoint URL.** Each connection gets its own random 256-bit
+  secret in the URL (``/webhooks/salesforce/<secret>``), shown once to an
+  admin. Only its SHA-256 hash is stored; it is looked up through the narrow
+  ``revnex_route_salesforce_webhook`` function (identifiers only). The
+  request log redacts the secret (``app/core/middleware.py``).
+* **Organization check.** ``OrganizationId`` in the message must be the
+  Salesforce org this connection was authorized for.
+* **Signal only.** The message is never ingested: it only names which object
+  type changed. The worker then runs a normal incremental sync with
+  REVNEX's own OAuth credentials, so a forged or altered message can at most
+  cause one extra sync and can never inject data.
+* **Replay / duplicates.** Each ``Notification/Id`` is stored once per
+  connection (unique key); Salesforce re-delivers until it gets ``Ack``.
+* **Never stored or logged:** the ``SessionId`` element and field values.
+* **XML safety:** bodies with a DTD/entity declaration are refused before
+  parsing (no entity expansion, no external entities).
+
+Change Data Capture (Pub/Sub API) is a long-lived gRPC subscription, not an
+HTTP webhook; it is not used. See docs/integrations.md.
 """
 
 import base64
@@ -26,11 +44,13 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import unquote
+from xml.etree import ElementTree
 
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
@@ -162,6 +182,110 @@ def parse_hubspot_events(body: bytes) -> list[ParsedEvent]:
     return events
 
 
+# --- Salesforce Outbound Messages ----------------------------------------------------------
+
+SOAP_ENVELOPE_NS = "http://schemas.xmlsoap.org/soap/envelope/"
+SALESFORCE_OUTBOUND_NS = "http://soap.sforce.com/2005/09/outbound"
+_XSI_TYPE = "{http://www.w3.org/2001/XMLSchema-instance}type"
+MAX_SALESFORCE_NOTIFICATIONS = 100
+# Salesforce record/org ids: 15 case-sensitive characters, or 18 with a checksum suffix.
+_SALESFORCE_ID = re.compile(r"^[A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?$")
+_SALESFORCE_OBJECTS = {
+    "Account": SyncObjectType.COMPANY,
+    "Contact": SyncObjectType.CONTACT,
+    "Lead": SyncObjectType.LEAD,
+    "Opportunity": SyncObjectType.DEAL,
+}
+_DECLARATION = re.compile(rb"<!\s*(DOCTYPE|ENTITY)", re.IGNORECASE)
+# Endpoint secrets are secrets.token_urlsafe(32): 43 URL-safe characters.
+ENDPOINT_SECRET_PATTERN = re.compile(r"^[A-Za-z0-9_-]{43}$")
+
+SALESFORCE_ACK = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    f'<soapenv:Envelope xmlns:soapenv="{SOAP_ENVELOPE_NS}">'
+    "<soapenv:Body>"
+    f'<notificationsResponse xmlns="{SALESFORCE_OUTBOUND_NS}">'
+    "<Ack>true</Ack></notificationsResponse>"
+    "</soapenv:Body></soapenv:Envelope>"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SalesforceMessage:
+    organization_id: str
+    events: list[ParsedEvent]
+
+
+def same_salesforce_id(a: str, b: str) -> bool:
+    """15- and 18-character forms of one id share their first 15 characters."""
+    return len(a) >= 15 and len(b) >= 15 and a[:15] == b[:15]
+
+
+def _text(element: ElementTree.Element, name: str) -> str:
+    child = element.find(f"{{{SALESFORCE_OUTBOUND_NS}}}{name}")
+    return (child.text or "").strip() if child is not None else ""
+
+
+def parse_salesforce_outbound(body: bytes) -> SalesforceMessage:
+    """Validate the SOAP structure and extract (notification id, object type).
+
+    Raises ValueError with a short reason (never echoing the body)."""
+    if _DECLARATION.search(body):
+        raise ValueError("DTD or entity declarations are not allowed")
+    try:
+        root = ElementTree.fromstring(body)  # noqa: S314 - DTDs refused above
+    except ElementTree.ParseError as exc:
+        raise ValueError("not well-formed XML") from exc
+    if root.tag != f"{{{SOAP_ENVELOPE_NS}}}Envelope":
+        raise ValueError("not a SOAP envelope")
+    soap_body = root.find(f"{{{SOAP_ENVELOPE_NS}}}Body")
+    notifications = (
+        soap_body.find(f"{{{SALESFORCE_OUTBOUND_NS}}}notifications")
+        if soap_body is not None
+        else None
+    )
+    if notifications is None:
+        raise ValueError("no outbound-message notifications element")
+    organization_id = _text(notifications, "OrganizationId")
+    if not _SALESFORCE_ID.match(organization_id):
+        raise ValueError("missing or invalid OrganizationId")
+    items = notifications.findall(f"{{{SALESFORCE_OUTBOUND_NS}}}Notification")
+    if not items or len(items) > MAX_SALESFORCE_NOTIFICATIONS:
+        raise ValueError("expected 1-100 notifications")
+    events: list[ParsedEvent] = []
+    for item in items:
+        notification_id = _text(item, "Id")
+        sobject = item.find(f"{{{SALESFORCE_OUTBOUND_NS}}}sObject")
+        if not _SALESFORCE_ID.match(notification_id) or sobject is None:
+            raise ValueError("notification without a valid Id or sObject")
+        sobject_type = (sobject.get(_XSI_TYPE) or "").rsplit(":", 1)[-1]
+        record_id = next(
+            ((c.text or "").strip() for c in sobject if c.tag.rsplit("}", 1)[-1] == "Id"), ""
+        )
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", sobject_type) or not (
+            _SALESFORCE_ID.match(record_id)
+        ):
+            raise ValueError("sObject without a valid type or Id")
+        # Hash identifiers only: field values are never kept.
+        canonical = json.dumps(
+            [organization_id, notification_id, sobject_type, record_id], separators=(",", ":")
+        ).encode("utf-8")
+        events.append(
+            ParsedEvent(
+                event_id=notification_id,
+                account_id=organization_id,
+                subscription_type=f"outbound.{sobject_type}"[:100],
+                object_type=_SALESFORCE_OBJECTS.get(sobject_type),
+                payload_hash=hashlib.sha256(canonical).hexdigest(),
+            )
+        )
+    return SalesforceMessage(organization_id=organization_id, events=events)
+
+
+def endpoint_secret_hash(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class Route:
     connection_id: uuid.UUID
@@ -179,21 +303,47 @@ async def route_account(database: Database, provider: str, account_id: str) -> l
         return [Route(row[0], row[1]) for row in rows]
 
 
+async def route_salesforce_endpoint(database: Database, secret: str) -> tuple[Route, str] | None:
+    """Endpoint secret -> (connection route, its Salesforce org id), or None.
+    Only active Salesforce connections with this endpoint enabled match."""
+    if not ENDPOINT_SECRET_PATTERN.match(secret):
+        return None
+    async with database.session_factory() as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT connection_id, organization_id, external_account_id "
+                    "FROM public.revnex_route_salesforce_webhook(:h)"
+                ),
+                {"h": endpoint_secret_hash(secret)},
+            )
+        ).first()
+    return (Route(row[0], row[1]), str(row[2])) if row is not None else None
+
+
 async def store_events(
     database: Database,
     runtime: IntegrationRuntime,
     provider: str,
     events: list[ParsedEvent],
+    *,
+    route: Route | None = None,
 ) -> dict[str, int]:
-    """Record each event under each matching connection, then queue processing."""
+    """Record each event under each matching connection, then queue processing.
+
+    ``route``: the connection is already known (Salesforce: from the endpoint
+    secret), so events are not routed by account id."""
     counts = {"accepted": 0, "duplicates": 0, "unrouted": 0}
     routes_cache: dict[str, list[Route]] = {}
     for event in events:
-        if event.account_id not in routes_cache:
-            routes_cache[event.account_id] = await route_account(
-                database, provider, event.account_id
-            )
-        routes = routes_cache[event.account_id]
+        if route is not None:
+            routes = [route]
+        else:
+            if event.account_id not in routes_cache:
+                routes_cache[event.account_id] = await route_account(
+                    database, provider, event.account_id
+                )
+            routes = routes_cache[event.account_id]
         if not routes:
             counts["unrouted"] += 1
             continue

@@ -5,8 +5,9 @@ authentication, active membership and a permission are checked by
 ``require_permission`` (which also sets the Row-Level Security tenant), and
 connections are always looked up inside that organization.
 
-Webhooks are public endpoints: they are authenticated by the provider's
-signature instead, and routed by the verified provider account id.
+Webhooks are public endpoints. HubSpot's are authenticated by the provider's
+signature and routed by the verified account id; Salesforce's (unsigned
+Outbound Messages) by a per-connection secret URL plus an org-id check.
 """
 
 import logging
@@ -37,10 +38,15 @@ from app.modules.integrations.schemas import (
     SyncRequestResponse,
     TestConnectionResponse,
     WebhookAck,
+    WebhookEndpointCreated,
 )
 from app.modules.integrations.webhooks import (
+    SALESFORCE_ACK,
     WebhookRejectedError,
     parse_hubspot_events,
+    parse_salesforce_outbound,
+    route_salesforce_endpoint,
+    same_salesforce_id,
     store_events,
     verify_hubspot_request,
 )
@@ -169,6 +175,44 @@ async def disconnect(
 ) -> Response:
     connection = await service.require_connection(session, ctx, connection_id, lock=True)
     await service.disconnect(session, ctx, runtime, connection)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/{connection_id}/webhook-endpoint",
+    response_model=WebhookEndpointCreated,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create (or rotate) the change-notification URL; the secret is shown ONCE",
+    responses={409: {"description": "Provider has no per-connection endpoint"}, **_ERRORS},
+)
+async def create_webhook_endpoint(
+    connection_id: uuid.UUID,
+    response: Response,
+    ctx: ManageCtx,
+    session: DbSession,
+    runtime: RuntimeDep,
+    limiter: LimiterDep,
+) -> WebhookEndpointCreated:
+    await enforce_rate_limit(
+        limiter, f"integrations:endpoint:{ctx.user_id}", limit=10, window_seconds=600
+    )
+    connection = await service.require_connection(session, ctx, connection_id, lock=True)
+    created = await service.create_webhook_endpoint(session, ctx, runtime, connection)
+    response.headers["Cache-Control"] = "no-store"  # the body contains a secret
+    return created
+
+
+@router.delete(
+    "/{connection_id}/webhook-endpoint",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Disable the change-notification URL (Salesforce calls are then refused)",
+    responses=_ERRORS,
+)
+async def disable_webhook_endpoint(
+    connection_id: uuid.UUID, ctx: ManageCtx, session: DbSession
+) -> Response:
+    connection = await service.require_connection(session, ctx, connection_id, lock=True)
+    await service.disable_webhook_endpoint(session, ctx, connection)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -368,15 +412,59 @@ async def hubspot_webhook(
     return WebhookAck(**counts)
 
 
+def _invalid_endpoint() -> AppError:
+    # One answer for unknown secret, disabled endpoint, inactive connection
+    # and wrong Salesforce org: nothing to learn by probing.
+    return AppError(
+        "Unknown or disabled webhook endpoint.", code="invalid_webhook_endpoint"
+    ).with_status(status.HTTP_401_UNAUTHORIZED)
+
+
 @webhook_router.post(
-    "/salesforce",
-    status_code=status.HTTP_501_NOT_IMPLEMENTED,
-    summary="Not supported: Salesforce does not sign record-change webhooks",
-    responses={501: {"description": "Use scheduled or manual incremental sync"}},
+    "/salesforce/{endpoint_secret}",
+    summary="Salesforce Outbound Messages (secret endpoint URL + org check)",
+    response_class=Response,
+    responses={
+        200: {"description": "SOAP Ack (also for duplicates)", "content": {"text/xml": {}}},
+        400: {"description": "Not a valid Outbound Message"},
+        401: {"description": "Unknown/disabled endpoint or wrong Salesforce org"},
+    },
 )
-async def salesforce_webhook() -> Response:
-    raise AppError(
-        "Salesforce change webhooks are not accepted: Salesforce does not sign them, so they "
-        "cannot be verified. Salesforce data is kept fresh by scheduled incremental syncs.",
-        code="webhook_not_supported",
-    ).with_status(status.HTTP_501_NOT_IMPLEMENTED)
+async def salesforce_webhook(
+    endpoint_secret: str,
+    request: Request,
+    runtime: RuntimeDep,
+    limiter: LimiterDep,
+    database: Annotated[Database, Depends(get_database)],
+) -> Response:
+    await enforce_rate_limit(
+        limiter, f"webhooks:salesforce:{client_ip(request)}", limit=600, window_seconds=60
+    )
+    body = await _read_limited_body(request, MAX_WEBHOOK_BYTES)
+    # Authenticate BEFORE parsing: unknown callers never reach the XML parser.
+    found = await route_salesforce_endpoint(database, endpoint_secret)
+    if found is None:
+        logger.warning("Rejected Salesforce outbound message", extra={"reason": "endpoint"})
+        raise _invalid_endpoint()
+    route, connected_org = found
+    try:
+        message = parse_salesforce_outbound(body)
+    except ValueError as exc:
+        logger.warning(
+            "Rejected Salesforce outbound message",
+            extra={"reason": str(exc), "connection_id": str(route.connection_id)},
+        )
+        raise AppError("Malformed outbound message.", code="malformed_webhook") from None
+    if not same_salesforce_id(message.organization_id, connected_org):
+        logger.warning(
+            "Rejected Salesforce outbound message",
+            extra={"reason": "organization", "connection_id": str(route.connection_id)},
+        )
+        raise _invalid_endpoint()
+    counts = await store_events(database, runtime, "salesforce", message.events, route=route)
+    logger.info(
+        "Salesforce outbound message accepted",
+        extra={"connection_id": str(route.connection_id), **counts},
+    )
+    # Duplicates are acknowledged too, so Salesforce stops re-delivering them.
+    return Response(SALESFORCE_ACK, media_type="text/xml; charset=utf-8")

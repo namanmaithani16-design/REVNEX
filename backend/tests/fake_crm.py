@@ -80,7 +80,7 @@ class FakeHubSpot:
                     self.failures.pop(index)
                 return httpx.Response(failure.status, json=failure.body, headers=failure.headers)
 
-        if path == "/oauth/2026-03/token":
+        if path == "/oauth/2026-09/token":
             form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
             self.token_requests.append(form)
             if form.get("client_secret") != "hs-secret":
@@ -107,7 +107,7 @@ class FakeHubSpot:
                     "expires_in": self.expires_in,
                 },
             )
-        if path == "/oauth/2026-03/token/introspect":
+        if path == "/oauth/2026-09/token/introspect":
             form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
             if form.get("token") not in self.access_tokens:
                 return httpx.Response(200, json={"active": False})
@@ -121,7 +121,7 @@ class FakeHubSpot:
                     "token_use": "access_token",
                 },
             )
-        if path == "/oauth/2026-03/token/revoke":
+        if path == "/oauth/2026-09/token/revoke":
             form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
             self.revoked.append(form.get("token", ""))
             self.refresh_revoked = True
@@ -314,6 +314,46 @@ class FakeCRM:
         return httpx.AsyncClient(
             transport=httpx.MockTransport(self.handler), follow_redirects=False
         )
+
+
+def salesforce_outbound_message(
+    org_id: str,
+    notifications: list[tuple[str, str, str, dict[str, str]]],
+    *,
+    session_id: str | None = None,
+) -> bytes:
+    """A synthetic Outbound Message (SOAP 1.1), shaped like the ones a
+    Salesforce Flow / workflow rule sends. ``notifications``: (notification
+    id, sObject type, record id, extra fields)."""
+    items = []
+    for notification_id, sobject_type, record_id, fields in notifications:
+        extra = "".join(f"<sf:{k}>{v}</sf:{k}>" for k, v in fields.items())
+        items.append(
+            "<Notification>"
+            f"<Id>{notification_id}</Id>"
+            f'<sObject xsi:type="sf:{sobject_type}" '
+            'xmlns:sf="urn:sobject.enterprise.soap.sforce.com">'
+            f"<sf:Id>{record_id}</sf:Id>{extra}"
+            "</sObject></Notification>"
+        )
+    session = (
+        f"<SessionId>{session_id}</SessionId>" if session_id else '<SessionId xsi:nil="true"/>'
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" '
+        'xmlns:xsd="http://www.w3.org/2001/XMLSchema" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+        "<soapenv:Body>"
+        '<notifications xmlns="http://soap.sforce.com/2005/09/outbound">'
+        f"<OrganizationId>{org_id}</OrganizationId>"
+        "<ActionId>04k000000000001AAA</ActionId>"
+        f"{session}"
+        f"<EnterpriseUrl>{SF_INSTANCE}/services/Soap/c/66.0/00D000000000001</EnterpriseUrl>"
+        f"<PartnerUrl>{SF_INSTANCE}/services/Soap/u/66.0/00D000000000001</PartnerUrl>"
+        + "".join(items)
+        + "</notifications></soapenv:Body></soapenv:Envelope>"
+    ).encode("utf-8")
 
 
 def _parse(value: str) -> datetime:

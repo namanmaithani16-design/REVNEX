@@ -53,6 +53,8 @@ class AuditEventType(StrEnum):
     INTEGRATION_UPDATED = "integration.updated"
     INTEGRATION_DISCONNECTED = "integration.disconnected"
     INTEGRATION_SYNC_REQUESTED = "integration.sync_requested"
+    INTEGRATION_WEBHOOK_ENDPOINT_CREATED = "integration.webhook_endpoint_created"
+    INTEGRATION_WEBHOOK_ENDPOINT_DISABLED = "integration.webhook_endpoint_disabled"
 
 
 def _check_metadata(metadata: dict[str, Any]) -> dict[str, Any]:

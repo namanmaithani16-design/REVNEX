@@ -23,6 +23,7 @@ from sqlalchemy.exc import DBAPIError
 from app.core.config import Settings
 from app.db.session import Database
 from app.db.tenancy import set_current_organization
+from app.modules.audit.models import AuditEvent
 from app.modules.companies.models import Company
 from app.modules.contacts.models import Contact
 from app.modules.integrations.credentials import get_access, get_connection, load_credential
@@ -44,10 +45,11 @@ from app.modules.integrations.webhooks import hubspot_signature
 from app.modules.integrations.worker import IntegrationWorker
 from app.modules.leads.models import Lead
 from tests.conftest import make_settings
-from tests.fake_crm import SF_INSTANCE, FakeCRM, sf_stamp
+from tests.fake_crm import SF_INSTANCE, FakeCRM, salesforce_outbound_message, sf_stamp
 from tests.integration.conftest import Actor
 
 WEBHOOK_URL = "https://api.example.com/api/v1/webhooks/hubspot"
+SF_WEBHOOK_BASE = "https://api.example.com/api/v1/webhooks/salesforce"
 OVERRIDES: dict[str, Any] = {
     "hubspot_client_id": "hs-client",
     "hubspot_client_secret": "hs-secret",
@@ -55,6 +57,7 @@ OVERRIDES: dict[str, Any] = {
     "salesforce_client_secret": "sf-secret",
     "integration_encryption_keys": f"v1:{generate_key()}",
     "hubspot_webhook_target_url": WEBHOOK_URL,
+    "salesforce_webhook_base_url": SF_WEBHOOK_BASE,
     "sync_retry_base_seconds": 1,
     "sync_retry_max_seconds": 5,
     "sync_lease_seconds": 30,
@@ -927,8 +930,10 @@ async def test_hubspot_webhook_is_verified_deduplicated_and_routed(
         assert stored is not None and stored.processing_status == "processed"
         assert len(stored.payload_hash) == 64
 
+    # Salesforce has its own per-connection secret URLs (tests below): the bare
+    # path is not an endpoint any more.
     salesforce = await public.post("/api/v1/webhooks/salesforce", content=b"<soap/>")
-    assert salesforce.status_code == 501
+    assert salesforce.status_code == 404
 
 
 # --- tenant isolation ---
@@ -1171,3 +1176,238 @@ async def test_worker_runs_jobs_and_stops_gracefully(
     stop.set()
     await asyncio.wait_for(running, timeout=10)  # returns: graceful shutdown
     assert running.done() and running.exception() is None
+
+
+# --- Salesforce: token refresh, incremental sync, limits (mocked org) ----------------------
+
+
+async def connect_salesforce(actor: Actor, crm: FakeCRM) -> dict[str, Any]:
+    started = await actor.post(f"{BASE}/salesforce/connect", json={})
+    assert started.status_code == 200, started.text
+    query = parse_qs(urlsplit(started.json()["authorization_url"]).query)
+    crm.salesforce.challenges.append(query["code_challenge"][0])
+    crm.salesforce.valid_codes.add("sf-code")
+    done = await actor.post(
+        f"{BASE}/salesforce/callback", json={"code": "sf-code", "state": query["state"][0]}
+    )
+    assert done.status_code == 201, done.text
+    body: dict[str, Any] = done.json()
+    return body
+
+
+async def test_salesforce_expired_session_is_refreshed_once_during_sync(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker
+) -> None:
+    ada: Actor = await register("ada")
+    _seed_salesforce(crm)
+    cid = (await connect_salesforce(ada, crm))["id"]
+    crm.salesforce.access_tokens.clear()  # Salesforce session expired (no expires_in)
+    job = (await sync(ada, cid, worker, sync_type="full", object_types=["company"]))[0]
+    assert job["status"] == "completed" and job["records_created"] == 3
+    grants = [r["grant_type"] for r in crm.salesforce.token_requests]
+    assert grants == ["authorization_code", "refresh_token"]
+
+
+async def test_salesforce_incremental_sync_uses_systemmodstamp_cursor(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker
+) -> None:
+    ada: Actor = await register("ada")
+    _seed_salesforce(crm)
+    for row in crm.salesforce.rows["Account"]:
+        row["SystemModstamp"] = sf_stamp(datetime.now(UTC) - timedelta(days=2))
+    cid = (await connect_salesforce(ada, crm))["id"]
+    await sync(ada, cid, worker, sync_type="full", object_types=["company"])
+    crm.salesforce.rows["Account"][0] = {
+        **crm.salesforce.rows["Account"][0],
+        "Industry": "Banking",
+        "SystemModstamp": sf_stamp(datetime.now(UTC)),
+    }
+    before = len(crm.salesforce.queries)
+    job = (await sync(ada, cid, worker, sync_type="incremental", object_types=["company"]))[0]
+    assert job["status"] == "completed" and job["sync_type"] == "incremental"
+    soql = [q for q in crm.salesforce.queries[before:] if "FROM Account" in q]
+    assert soql and "SystemModstamp >= " in soql[0] and "ORDER BY SystemModstamp ASC" in soql[0]
+    # The changed account is updated; boundary records may be re-read harmlessly.
+    assert job["records_updated"] == 1 and job["records_created"] == 0
+    initech = next(
+        c for c in (await ada.get("/api/v1/companies")).json()["items"] if c["name"] == "Initech"
+    )
+    assert initech["industry"] == "Banking"
+
+
+async def test_salesforce_api_limit_is_retried_later(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker
+) -> None:
+    ada: Actor = await register("ada")
+    _seed_salesforce(crm)
+    cid = (await connect_salesforce(ada, crm))["id"]
+    crm.salesforce.fail(
+        "/services/data", 403, [{"errorCode": "REQUEST_LIMIT_EXCEEDED", "message": "x"}]
+    )
+    job = (await sync(ada, cid, worker, sync_type="full", object_types=["company"]))[0]
+    assert job["status"] == "pending" and job["error_code"] == "rate_limited"
+    assert job["attempts"] == 1  # back-off scheduled, not failed
+    connection = (await ada.get(f"{BASE}/{cid}")).json()
+    assert connection["status"] == "connected"  # a limit is not a broken connection
+
+
+# --- Salesforce Outbound Messages ------------------------------------------------------------
+
+SF_ACCOUNT = "001000000000001AAA"
+SF_CONTACT = "003000000000001AAA"
+
+
+def _outbound(org_id: str, *notes: tuple[str, str, str]) -> bytes:
+    return salesforce_outbound_message(
+        org_id,
+        [(nid, sobject, rid, {"Name": "ignored value"}) for nid, sobject, rid in notes],
+        session_id="00D000000000001!SESSION-MUST-NOT-BE-KEPT",
+    )
+
+
+async def _audit_types(database: Database, organization_id: str) -> list[str]:
+    async with database.session_factory() as session:
+        rows = await session.scalars(
+            select(AuditEvent.event_type).where(
+                AuditEvent.organization_id == uuid.UUID(organization_id)
+            )
+        )
+        return list(rows)
+
+
+async def test_salesforce_outbound_messages_end_to_end(
+    register: Callable[..., Any],
+    add_member: Callable[..., Any],
+    crm: FakeCRM,
+    worker: IntegrationWorker,
+    clients: Callable[[], AsyncClient],
+    database: Database,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO")
+    ada: Actor = await register("ada")
+    mike: Actor = await register("mike")
+    bob: Actor = await register("bob")
+    await add_member(ada, mike, "manager")
+    assert ada.organization_id and bob.organization_id
+    _seed_salesforce(crm)
+    connection = await connect_salesforce(ada, crm)
+    cid, org_id = connection["id"], connection["external_account_id"]
+    assert connection["supports_webhook_endpoint"] is True
+    assert connection["webhook_endpoint_configured"] is False
+    endpoint = f"{BASE}/{cid}/webhook-endpoint"
+
+    # Only admins create it; other organizations cannot even see the connection.
+    assert (await mike.post(endpoint, org=ada.organization_id)).status_code == 403
+    assert (await bob.post(endpoint)).status_code == 404
+    created = await ada.post(endpoint)
+    assert created.status_code == 201, created.text
+    assert created.headers["cache-control"] == "no-store"
+    url = created.json()["url"]
+    secret = url.rsplit("/", 1)[1]
+    assert url == f"{SF_WEBHOOK_BASE}/{secret}" and len(secret) == 43
+    assert created.json()["replaced_previous"] is False
+    view = (await ada.get(f"{BASE}/{cid}")).text
+    assert secret not in view and '"webhook_endpoint_configured":true' in view
+
+    public = clients()  # Salesforce: no REVNEX credentials
+    hook = f"/api/v1/webhooks/salesforce/{secret}"
+    body = _outbound(
+        org_id,
+        ("04l000000000001AAA", "Account", SF_ACCOUNT),
+        ("04l000000000002AAA", "Contact", SF_CONTACT),
+        ("04l000000000003AAA", "Invoice__c", "a01000000000001AAA"),
+    )
+    headers = {"Content-Type": "text/xml; charset=utf-8", "SOAPAction": '""'}
+    first = await public.post(hook, content=body, headers=headers)
+    assert first.status_code == 200, first.text
+    assert first.headers["content-type"].startswith("text/xml")
+    assert "<Ack>true</Ack>" in first.text
+    # Salesforce re-delivers until acknowledged: duplicates are acked, stored once.
+    again = await public.post(hook, content=body, headers=headers)
+    assert again.status_code == 200 and "<Ack>true</Ack>" in again.text
+    assert await count(database, WebhookEvent, ada.organization_id) == 3
+    assert await count(database, WebhookEvent, bob.organization_id) == 0
+
+    # Rejections: wrong/unknown secret, other Salesforce org, malformed, DTD.
+    wrong = "B" * 43
+    assert (
+        await public.post(f"/api/v1/webhooks/salesforce/{wrong}", content=body, headers=headers)
+    ).status_code == 401
+    assert (
+        await public.post("/api/v1/webhooks/salesforce/short", content=body, headers=headers)
+    ).status_code == 401
+    other_org = _outbound("00D000000000009EAA", ("04l000000000009AAA", "Account", SF_ACCOUNT))
+    rejected = await public.post(hook, content=other_org, headers=headers)
+    assert rejected.status_code == 401
+    assert rejected.json()["error"]["code"] == "invalid_webhook_endpoint"
+    assert (await public.post(hook, content=b"<oops", headers=headers)).status_code == 400
+    dtd = b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><x>&a;</x>'
+    assert (await public.post(hook, content=dtd, headers=headers)).status_code == 400
+    assert await count(database, WebhookEvent, ada.organization_id) == 3  # nothing new
+
+    # The worker turns the signals into normal incremental syncs (own credentials).
+    results = await drain(worker)
+    assert results.count("processed") == 2 and "ignored" in results
+    jobs = (await ada.get(f"{BASE}/{cid}/sync-jobs")).json()["items"]
+    assert {(j["object_type"], j["trigger"], j["status"]) for j in jobs} == {
+        ("company", "webhook", "completed"),
+        ("contact", "webhook", "completed"),
+    }
+    names = {c["name"] for c in (await ada.get("/api/v1/companies")).json()["items"]}
+    assert "ignored value" not in names  # message field values are never ingested
+    async with database.session_factory() as session:
+        events = list(await session.scalars(select(WebhookEvent)))
+    assert {e.processing_status for e in events} == {"processed", "ignored"}
+    assert all(e.provider == "salesforce" for e in events)
+
+    # Rotation invalidates the old URL at once; disabling and disconnecting too.
+    rotated = await ada.post(endpoint)
+    assert rotated.json()["replaced_previous"] is True
+    new_secret = rotated.json()["url"].rsplit("/", 1)[1]
+    assert (await public.post(hook, content=body, headers=headers)).status_code == 401
+    new_hook = f"/api/v1/webhooks/salesforce/{new_secret}"
+    assert (await public.post(new_hook, content=body, headers=headers)).status_code == 200
+    assert (await ada.delete(endpoint)).status_code == 204
+    assert (await ada.delete(endpoint)).status_code == 204  # idempotent
+    assert (await public.post(new_hook, content=body, headers=headers)).status_code == 401
+    third = (await ada.post(endpoint)).json()["url"].rsplit("/", 1)[1]
+    assert (await ada.delete(f"{BASE}/{cid}")).status_code == 204  # disconnect
+    third_hook = f"/api/v1/webhooks/salesforce/{third}"
+    assert (await public.post(third_hook, content=body, headers=headers)).status_code == 401
+    assert (await ada.get(f"{BASE}/{cid}")).json()["webhook_endpoint_configured"] is False
+
+    # Audit trail, and no secret or Salesforce session id anywhere in the logs.
+    audit = await _audit_types(database, ada.organization_id)
+    assert audit.count("integration.webhook_endpoint_created") == 3
+    assert audit.count("integration.webhook_endpoint_disabled") == 1
+    assert "integration.connected" in audit and "integration.disconnected" in audit
+    logged = "\n".join(str(record.__dict__) for record in caplog.records)
+    assert "[redacted]" in logged
+    for value in (secret, new_secret, third, "SESSION-MUST-NOT-BE-KEPT", "ignored value"):
+        assert value not in logged
+
+
+async def test_hubspot_has_no_per_connection_endpoint(
+    register: Callable[..., Any], crm: FakeCRM
+) -> None:
+    ada: Actor = await register("ada")
+    cid = (await connect_hubspot(ada, crm))["id"]
+    response = await ada.post(f"{BASE}/{cid}/webhook-endpoint")
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "webhook_endpoint_not_supported"
+
+
+async def test_salesforce_routing_function_needs_the_secret(app_database: Database) -> None:
+    async with app_database.session_factory() as session:
+        rows = await session.execute(
+            text("SELECT * FROM public.revnex_route_salesforce_webhook(:h)"), {"h": "0" * 64}
+        )
+        assert list(rows) == []
+        public_can_run = await session.scalar(
+            text(
+                "SELECT has_function_privilege('public', "
+                "'public.revnex_route_salesforce_webhook(text)', 'EXECUTE')"
+            )
+        )
+        assert public_can_run is False

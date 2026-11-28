@@ -78,7 +78,9 @@ from app.modules.integrations.schemas import (
     SyncRequest,
     SyncRequestResponse,
     TestConnectionResponse,
+    WebhookEndpointCreated,
 )
+from app.modules.integrations.webhooks import endpoint_secret_hash
 from app.modules.organizations.dependencies import OrganizationContext
 from app.schemas.common import PageParams
 
@@ -411,7 +413,90 @@ async def connection_view(
         records_synced=int(records or 0) + int(staged or 0),
         active_jobs=int(active or 0),
         latest_job=_job_read(latest),
+        supports_webhook_endpoint=_supports_endpoint(runtime, connection),
+        webhook_endpoint_configured=connection.webhook_secret_hash is not None,
+        webhook_endpoint_created_at=connection.webhook_secret_created_at,
     )
+
+
+def _supports_endpoint(runtime: IntegrationRuntime, connection: IntegrationConnection) -> bool:
+    try:
+        return runtime.registry.get(connection.provider).supports_webhook_endpoint
+    except NotFoundError:
+        return False
+
+
+# --- inbound change-notification endpoint (Salesforce Outbound Messages) ----------------
+
+
+async def create_webhook_endpoint(
+    session: AsyncSession,
+    ctx: OrganizationContext,
+    runtime: IntegrationRuntime,
+    connection: IntegrationConnection,
+) -> WebhookEndpointCreated:
+    """Create or rotate the secret endpoint URL. The secret is returned once;
+    only its SHA-256 hash is stored. Rotating invalidates the old URL at once."""
+    if not _supports_endpoint(runtime, connection):
+        raise ConflictError(
+            "This provider is configured with app-level webhooks, not a per-connection URL.",
+            code="webhook_endpoint_not_supported",
+        )
+    if connection.status == ConnectionStatus.DISCONNECTED.value:
+        raise ConflictError("This integration is disconnected.", code="integration_disconnected")
+    base = runtime.settings.salesforce_webhook_base_url
+    if base is None:
+        raise IntegrationNotConfiguredError(
+            "Salesforce change notifications are not configured on this server "
+            "(SALESFORCE_WEBHOOK_BASE_URL). See docs/integrations.md."
+        )
+    secret = secrets.token_urlsafe(32)
+    replaced = connection.webhook_secret_hash is not None
+    now = datetime.now(UTC)
+    connection.webhook_secret_hash = endpoint_secret_hash(secret)
+    connection.webhook_secret_created_at = now
+    record_integration_event(
+        session,
+        connection,
+        "webhook.endpoint_rotated" if replaced else "webhook.endpoint_created",
+        "Change-notification URL "
+        + ("rotated: the previous URL no longer works" if replaced else "created"),
+    )
+    record_event(
+        session,
+        AuditEventType.INTEGRATION_WEBHOOK_ENDPOINT_CREATED,
+        actor_user_id=ctx.user_id,
+        organization_id=ctx.organization_id,
+        resource_type=RESOURCE,
+        resource_id=connection.id,
+        metadata={"provider": connection.provider, "replaced_previous": replaced},
+    )
+    await session.commit()
+    return WebhookEndpointCreated(
+        url=f"{str(base).rstrip('/')}/{secret}", created_at=now, replaced_previous=replaced
+    )
+
+
+async def disable_webhook_endpoint(
+    session: AsyncSession, ctx: OrganizationContext, connection: IntegrationConnection
+) -> None:
+    if connection.webhook_secret_hash is None:
+        return  # already disabled: idempotent
+    connection.webhook_secret_hash = None
+    connection.webhook_secret_created_at = None
+    record_integration_event(
+        session, connection, "webhook.endpoint_disabled", "Change-notification URL disabled"
+    )
+    record_event(
+        session,
+        AuditEventType.INTEGRATION_WEBHOOK_ENDPOINT_DISABLED,
+        actor_user_id=ctx.user_id,
+        organization_id=ctx.organization_id,
+        resource_type=RESOURCE,
+        resource_id=connection.id,
+        metadata={"provider": connection.provider},
+    )
+    await session.commit()
 
 
 async def list_connections(
@@ -476,6 +561,9 @@ async def disconnect(
     now = datetime.now(UTC)
     connection.status = ConnectionStatus.DISCONNECTED.value
     connection.disconnected_at = now
+    # A reconnect must not silently revive an old notification URL.
+    connection.webhook_secret_hash = None
+    connection.webhook_secret_created_at = None
     await session.execute(
         update(SyncJob)
         .where(

@@ -1,8 +1,8 @@
-# REVNEX Integrations (Sprint 3)
+# REVNEX Integrations (Sprint 3, completed in 3.2)
 
 REVNEX imports CRM data from **HubSpot** and **Salesforce** into its own companies, contacts and leads, in the background, per organization, without ever overwriting edits made in REVNEX.
 
-> **What has been verified:** every connector code path runs against **mocked** provider APIs in the automated tests (`backend/tests/fake_crm.py`). No live HubSpot or Salesforce account has been connected yet. Doing that needs developer apps you create yourself (below).
+> **What has been verified:** every connector code path runs against **mocked** provider APIs in the automated tests (`backend/tests/fake_crm.py`), including synthetic Salesforce Outbound Messages. No live HubSpot or Salesforce account has been connected yet. Doing that needs developer apps you create yourself (below, and section 9 for the exact checklist).
 
 ---
 
@@ -50,7 +50,7 @@ REVNEX imports CRM data from **HubSpot** and **Salesforce** into its own compani
 | `ingestion.py` | Provider-neutral validation, deduplication and merge rules |
 | `queue.py` | Redis stream (consumer group) + per-connection lock |
 | `worker.py`, `app/worker.py` | The worker process: consumers + sweeper |
-| `webhooks.py` | HubSpot signature verification, routing, de-duplication |
+| `webhooks.py` | HubSpot signature verification; Salesforce Outbound Message parsing (secret URL + org check); routing, de-duplication, queueing |
 
 **Adding a connector** (e.g. Pipedrive): implement `IntegrationProvider` in `providers/pipedrive.py` (return records in the neutral shape), register it in `build_registry`, and add the provider to the frontend label map. The OAuth service, worker, ingestion and UI need no changes.
 
@@ -69,10 +69,12 @@ REVNEX imports CRM data from **HubSpot** and **Salesforce** into its own compani
 | Token storage | AES-256-GCM; associated data binds ciphertext to its connection and field; key version stored per row; no plaintext fallback |
 | Token exposure | No API response, log line, audit entry or error message contains a token; `TokenSet`/`ConnectionAccess` reprs hide them; provider error *texts* are never stored (only status + provider error code) |
 | Outbound requests | Redirects are not followed; Salesforce `instance_url` and continuation URLs must be Salesforce HTTPS hosts; login URL is allow-listed |
-| Webhooks | HubSpot v3 HMAC signature, 5-minute timestamp window, constant-time compare, per-event de-duplication, routing by the *verified* account id only |
-| Cross-tenant lookups | Only two narrow `SECURITY DEFINER` functions, returning identifiers only (see `docs/database-design.md`) |
-| Rate limiting | Connect/callback 20 per 10 min per user; sync 60/hour per organization; test 10/min per connection; webhooks 600/min per IP |
-| Audit | `integration.connect_started`, `integration.connected`, `integration.updated`, `integration.disconnected`, `integration.sync_requested` |
+| Webhooks (HubSpot) | v3 HMAC signature, 5-minute timestamp window, constant-time compare, per-event de-duplication, routing by the *verified* account id only |
+| Webhooks (Salesforce) | Outbound Messages are unsigned, so: a per-connection **secret endpoint URL** (256-bit, shown once, only its SHA-256 hash stored, rotatable), the message's `OrganizationId` must be the connected org, per-notification de-duplication, and the message is only a *signal*: data is always fetched with REVNEX's own OAuth credentials (section 6a) |
+| Logs | The request log redacts the secret segment of `/webhooks/salesforce/<secret>`; nginx does not access-log `/api/v1/webhooks/`; the HTTP client library's per-request URL logging is turned off |
+| Cross-tenant lookups | Only three narrow `SECURITY DEFINER` functions, returning identifiers only (see `docs/database-design.md`) |
+| Rate limiting | Connect/callback 20 per 10 min per user; sync 60/hour per organization; test 10/min per connection; endpoint creation 10 per 10 min per user; webhooks 600/min per IP |
+| Audit | `integration.connect_started`, `integration.connected`, `integration.updated`, `integration.disconnected`, `integration.sync_requested`, `integration.webhook_endpoint_created`, `integration.webhook_endpoint_disabled` |
 
 ---
 
@@ -104,7 +106,7 @@ Known data gaps (by design, not guessed): HubSpot contacts without first **and**
 * **Start the worker:** `cd backend; python -m app.worker` (Docker: the `worker` service). It needs `REDIS_URL` and uses the restricted `revnex_app` role.
 * **Sync types:** *Full* (list everything) or *Incremental* (records modified at/after the stored cursor; the boundary record is re-read harmlessly). Full syncs set the cursor too.
 * **Cursor overlap:** the cursor never moves past "job start − 5 minutes", so a record edited in the CRM *while* a sync was paging is read again by the next incremental sync (re-reading is idempotent; missing an edit is not).
-* **Triggers:** manual (UI/API), scheduled (`sync_interval_minutes`: hourly/6-hourly/daily, created by the sweeper), webhook (HubSpot change → coalesced incremental sync).
+* **Triggers:** manual (UI/API), scheduled (`sync_interval_minutes`: hourly/6-hourly/daily, created by the sweeper), webhook (HubSpot webhook or Salesforce Outbound Message → coalesced incremental sync of that object type).
 * **Duplicate protection:** one pending/running job per connection + object type (database index).
 * **Concurrency:** a Redis lock allows one running job per connection (also keeps token refresh and provider rate limits sane). The lock's owner token is unique per job run, and it is only released or extended by its owner.
 * **Retries:** rate limits, provider outages, timeouts and unexpected errors are retried with exponential back-off + jitter (`SYNC_RETRY_BASE_SECONDS` × 2^(attempt−1), capped at `SYNC_RETRY_MAX_SECONDS`, never sooner than the provider's `Retry-After`), up to `SYNC_MAX_ATTEMPTS`. Revoked access, missing permissions and bad configuration fail immediately.
@@ -125,7 +127,7 @@ Known data gaps (by design, not guessed): HubSpot contacts without first **and**
 5. Test with a free HubSpot test account (developer accounts can create test portals).
 6. **Webhooks (optional):** in the app's webhook settings set the target URL to your **public HTTPS** API URL + `/api/v1/webhooks/hubspot` (localhost cannot receive webhooks; use a tunnel for testing) and put exactly that URL in `HUBSPOT_WEBHOOK_TARGET_URL`. Subscribe to `contact.*`, `company.*`, `deal.*` change events.
 
-API endpoints used (HubSpot docs, checked 2026-11): `https://app.hubspot.com/oauth/authorize`; `POST https://api.hubapi.com/oauth/2026-03/token` (+ `/introspect`, `/revoke`; the v1 endpoints are deprecated, with removal announced for 2027-02-16); `GET /crm/v3/objects/{companies|contacts|deals}`; `POST /crm/v3/objects/{type}/search` (up to 200 per page, 10,000 results per query, `after` sent as an integer). Public apps are limited to 110 requests / 10 s per account and search to 5 requests / s.
+API endpoints used (HubSpot docs, checked 2026-11-28): `https://app.hubspot.com/oauth/authorize`; `POST https://api.hubapi.com/oauth/2026-09/token` (+ `/introspect`, `/revoke`; 2026-09 is HubSpot's current OAuth API version, same form parameters as 2026-03, and the refresh response includes `refresh_token` and `expires_in`; the v1 endpoints are deprecated, with removal announced for 2027-02-16); `GET /crm/v3/objects/{companies|contacts|deals}`; `POST /crm/v3/objects/{type}/search` (up to 200 per page, 10,000 results per query, `after` sent as an integer). Public apps are limited to 110 requests / 10 s per account and search to 5 requests / s.
 
 **API versions (re-checked 2026-11-28):** since 2026-03-30 HubSpot publishes date-versioned APIs; the current search guide shows `/crm/objects/2026-09/{object}/search`. HubSpot's versioning guide states that the legacy v1–v4 paths "are still supported and available at their previous URLs", so REVNEX keeps the v3 CRM paths for now. No v3 sunset date was found. Moving to the date-versioned paths is a follow-up, to be done with a live test account.
 
@@ -143,9 +145,41 @@ API endpoints used (HubSpot docs, checked 2026-11): `https://app.hubspot.com/oau
 
 REVNEX uses REST API version `SALESFORCE_API_VERSION` (default `v66.0`, Spring '26; the Salesforce documentation pages refused automated access during the 2026-11-28 review, so re-check the latest version and the token response fields against a Developer Edition org) and SOQL queries ordered by `SystemModstamp`; continuation via `nextRecordsUrl`. An org that has used its daily API allocation returns `REQUEST_LIMIT_EXCEEDED`, and the job retries later.
 
-**Webhooks:** not supported for Salesforce. Salesforce does not sign record-change callbacks (Outbound Messages are unsigned SOAP; Change Data Capture needs a long-lived Pub/Sub API subscription), so they cannot be verified. Use scheduled incremental syncs. `POST /api/v1/webhooks/salesforce` answers `501`.
+### 6a. Salesforce change notifications (Outbound Messages, optional)
 
-*Impact:* Salesforce changes reach REVNEX only on the next scheduled (hourly at most) or manual sync, not in near real time, and every scheduled sync costs API calls from the org's daily allocation even when nothing changed. A future option is a Pub/Sub API (gRPC) Change Data Capture subscriber running in the worker.
+Salesforce can call an HTTPS endpoint when a record changes: an **Outbound Message**, sent by a record-triggered **Flow** (or a legacy workflow rule) as a SOAP 1.1 `POST`. REVNEX uses it as a *"something changed"* signal:
+
+```
+Salesforce Flow ──Outbound Message (SOAP)──▶ POST /api/v1/webhooks/salesforce/<secret>
+                                                │ 1. secret → connection (hash lookup, SECURITY DEFINER, ids only)
+                                                │ 2. parse SOAP (DTDs refused); OrganizationId must match
+                                                │ 3. store each Notification Id once (replay protection)
+                                                ▼ 4. answer <Ack>true</Ack> (also for duplicates)
+                                   worker: webhook event ──▶ coalesced incremental sync (own OAuth token)
+```
+
+**Why a secret URL (and not a signature)?** Outbound Messages carry no signature header that REVNEX could verify, so REVNEX does not trust the message itself:
+
+* the URL contains a per-connection 256-bit secret. It is shown **once** when an admin creates it; only its SHA-256 hash is stored. *Replace URL* rotates it (the old URL stops working at once); *Turn off* and *Disconnect* disable it;
+* `OrganizationId` in the message must be the Salesforce org the connection was authorized for (15/18-character ids compared on their 15-character form);
+* field values in the message are **ignored**: the worker runs a normal incremental sync with REVNEX's own OAuth credentials. A forged or altered message can at most cause one extra sync; it cannot inject data;
+* each `Notification/Id` is stored once per connection, so Salesforce's re-deliveries are acknowledged and dropped;
+* `SessionId` is never stored or logged. Leave **Send Session ID** unchecked anyway;
+* bodies over 1 MB, documents with a DTD/entity declaration, non-SOAP bodies and more than 100 notifications are refused.
+
+**Setup** (needs a public HTTPS URL that reaches the API; localhost cannot receive it; use a tunnel for testing):
+
+1. Set `SALESFORCE_WEBHOOK_BASE_URL` to the public URL of `/api/v1/webhooks/salesforce`, e.g. `https://api.example.com/api/v1/webhooks/salesforce`, and restart the API.
+2. In REVNEX, open the Salesforce connection → **Change notifications** → **Create notification URL** (admins only). Copy the URL: it is shown once.
+3. In Salesforce Setup, create an **Outbound Message** for each object you want (Account, Contact, Lead, Opportunity): Endpoint URL = the copied URL; fields: `Id` is enough (other fields are ignored); **Send Session ID: off**.
+4. Create a **record-triggered Flow** (on create and update) for each object that sends that Outbound Message. Activate it.
+5. Change a record: the connection's activity log shows *"Change notification queued a company sync"*, followed by the sync.
+
+Other object types are acknowledged and ignored. If notifications are turned off in REVNEX, deactivate the Flow too, otherwise Salesforce keeps retrying the refused messages.
+
+> **Verification status.** The message format (namespace `http://soap.sforce.com/2005/09/outbound`, `OrganizationId`, `Notification/Id`, `sObject` with `xsi:type`, the `<Ack>true</Ack>` response) and the facts that Outbound Messages are unsigned and re-delivered until acknowledged are based on Salesforce's Outbound Messaging documentation as known before this sprint. The official pages **refused automated access** during Sprint 3.2 (HTTP 403), so they could not be re-checked, and REVNEX's security does not depend on them. The tests use **synthetic** messages (`tests/fake_crm.py`). Confirm with a real Developer Edition org (section 9) before relying on it in production.
+
+*Not used:* Change Data Capture / Pub/Sub API. It is a long-lived gRPC subscription, not an HTTP webhook, and would need a separate always-on subscriber. *Without* Outbound Messages, Salesforce changes arrive with the next scheduled (hourly at most) or manual sync, and every scheduled sync uses API calls from the org's daily allocation.
 
 ---
 
@@ -158,6 +192,7 @@ REVNEX uses REST API version `SALESFORCE_API_VERSION` (default `v66.0`, Spring '
 | `INTEGRATION_OAUTH_REDIRECT_URL` | no | Default `FRONTEND_BASE_URL/integrations/oauth/callback` |
 | `HUBSPOT_CLIENT_ID` / `_SECRET` / `_SCOPES` / `_WEBHOOK_TARGET_URL` | per provider | See section 5 |
 | `SALESFORCE_CLIENT_ID` / `_SECRET` / `_LOGIN_URL` / `_API_VERSION` / `_SCOPES` | per provider | See section 6 |
+| `SALESFORCE_WEBHOOK_BASE_URL` | no | Public HTTPS URL of `/api/v1/webhooks/salesforce` (section 6a). Empty = change notifications off |
 | `SYNC_PAGE_SIZE`, `SYNC_JOB_TIMEOUT_SECONDS`, `SYNC_MAX_ATTEMPTS`, `SYNC_RETRY_BASE_SECONDS`, `SYNC_RETRY_MAX_SECONDS`, `SYNC_LEASE_SECONDS` | no | Worker behaviour (section 4) |
 | `WORKER_CONCURRENCY`, `WORKER_POLL_SECONDS`, `WORKER_SHUTDOWN_GRACE_SECONDS` | no | Worker process |
 
@@ -178,3 +213,23 @@ REVNEX uses REST API version `SALESFORCE_API_VERSION` (default `v66.0`, Spring '
 | Job retrying with `rate_limited` | Provider limit reached | Nothing: it retries after the provider's delay |
 | Many contacts **skipped** with `missing:first_name,last_name` | The CRM has contacts without names | Add names in the CRM, or accept that REVNEX requires them |
 | `401 invalid_signature` on webhooks | `HUBSPOT_WEBHOOK_TARGET_URL` differs from the URL HubSpot calls, or a wrong client secret | Make them identical |
+| *Create notification URL* answers `503` | `SALESFORCE_WEBHOOK_BASE_URL` is not set | Section 6a step 1 |
+| Salesforce Outbound Message delivery status shows `401` | URL replaced/turned off, connection disconnected, or the message comes from another Salesforce org | Create a new URL and paste it into the Outbound Message |
+| Delivery status shows `400` | Not an Outbound Message (e.g. a test POST from another tool) | Use Salesforce's Outbound Message, not a custom callout |
+| Notifications acknowledged but no sync appears | The object is not Account/Contact/Lead/Opportunity, or the worker is not running | Check the activity log; start the worker |
+
+---
+
+## 9. Live verification checklist (needs your accounts; nothing here has been run yet)
+
+Automated tests cover every path with mocked providers. A live check needs credentials only you can create. Never commit them; put them only in the git-ignored `backend\.env` (and the root `.env` for Docker).
+
+| Step | HubSpot | Salesforce |
+|---|---|---|
+| Account | Free developer account + a **test** portal | Free **Developer Edition** org |
+| App | Public app with redirect `http://localhost:5173/integrations/oauth/callback` and the 4 scopes (section 5) | External Client App: same callback, scopes `api` + `refresh_token`, PKCE required (section 6) |
+| Variables | `HUBSPOT_CLIENT_ID`, `HUBSPOT_CLIENT_SECRET` | `SALESFORCE_CLIENT_ID`, `SALESFORCE_CLIENT_SECRET` (+ `SALESFORCE_LOGIN_URL` for My Domain / sandbox) |
+| Always needed | `INTEGRATION_ENCRYPTION_KEYS` (already set locally), Redis + the worker | same |
+| Webhooks (optional) | Public HTTPS URL (tunnel) in the app + `HUBSPOT_WEBHOOK_TARGET_URL` | Public HTTPS URL in `SALESFORCE_WEBHOOK_BASE_URL` + Outbound Message + Flow (section 6a) |
+
+Then: restart the API and worker → Integrations → **Connect** → approve → **Test** → **Full sync** → edit a record in the CRM → **Sync changes** (or wait for the notification) → check the companies/contacts pages and the sync history.
