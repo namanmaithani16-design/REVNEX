@@ -232,3 +232,124 @@ export interface DashboardSummary {
   leads_by_status: Record<string, number>
   active_members: number
 }
+
+// --- Integrations (Sprint 3) ------------------------------------------------------
+
+export type IntegrationObjectType = 'company' | 'contact' | 'lead' | 'deal'
+export type ConnectionStatus = 'connected' | 'error' | 'reauth_required' | 'disconnected'
+export type SyncStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'completed_with_errors'
+  | 'failed'
+  | 'cancelled'
+export type SyncType = 'full' | 'incremental'
+export type SyncTrigger = 'manual' | 'scheduled' | 'webhook'
+
+export interface IntegrationProviderInfo {
+  key: string
+  display_name: string
+  description: string
+  /** False until the server has OAuth client credentials for this provider. */
+  configured: boolean
+  encryption_configured: boolean
+  supports_webhooks: boolean
+  objects: {
+    object_type: IntegrationObjectType
+    external_name: string
+    maps_to: string
+    description: string
+  }[]
+}
+
+export interface SyncJob {
+  id: string
+  integration_connection_id: string
+  object_type: IntegrationObjectType
+  sync_type: SyncType
+  trigger: SyncTrigger
+  status: SyncStatus
+  attempts: number
+  max_attempts: number
+  run_after: string
+  created_at: string
+  started_at: string | null
+  completed_at: string | null
+  records_fetched: number
+  records_created: number
+  records_updated: number
+  records_unchanged: number
+  records_skipped: number
+  records_failed: number
+  conflicts: number
+  error_code: string | null
+  error_summary: string | null
+  cancel_requested: boolean
+}
+
+/** Never contains tokens: credentials stay on the server. */
+export interface IntegrationConnection {
+  id: string
+  provider: string
+  provider_name: string
+  connection_name: string
+  external_account_id: string
+  external_account_name: string | null
+  status: ConnectionStatus
+  connected_by_user_id: string | null
+  connected_at: string | null
+  disconnected_at: string | null
+  last_synced_at: string | null
+  last_error_at: string | null
+  last_error_code: string | null
+  last_error_message: string | null
+  sync_interval_minutes: number | null
+  created_at: string
+  updated_at: string
+  details: Record<string, unknown>
+  records_synced: number
+  active_jobs: number
+  latest_job: SyncJob | null
+}
+
+export interface IntegrationEventItem {
+  id: string
+  event_type: string
+  level: 'info' | 'warning' | 'error'
+  message: string
+  created_at: string
+  metadata: Record<string, unknown>
+}
+
+export interface IntegrationObjectStatus {
+  object_type: IntegrationObjectType
+  external_name: string
+  maps_to: string
+  description: string
+  records_linked: number
+  cursor: string | null
+  last_successful_sync_at: string | null
+}
+
+export interface ExternalRecordItem {
+  id: string
+  object_type: IntegrationObjectType
+  external_record_id: string
+  name: string | null
+  data: Record<string, unknown>
+  external_updated_at: string | null
+  last_synced_at: string
+}
+
+export interface SyncRequestResult {
+  jobs: SyncJob[]
+  already_queued: IntegrationObjectType[]
+}
+
+export interface ConnectionTestResult {
+  ok: boolean
+  status: ConnectionStatus
+  external_account_name: string | null
+  message: string
+}

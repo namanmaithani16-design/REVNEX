@@ -38,6 +38,7 @@ from app.core.rate_limit import InMemoryRateLimiter
 from app.db.models import metadata
 from app.db.session import Database
 from app.main import create_app
+from app.modules.integrations.jobs import IntegrationRuntime
 from tests.conftest import make_settings
 
 # Real servers on a developer laptop can take more than the unit tests' 1 s to
@@ -135,13 +136,18 @@ def outbox() -> DevOutboxEmailSender:
 def make_app(
     app_database: Database, outbox: DevOutboxEmailSender, test_app_database_url: str
 ) -> Callable[..., FastAPI]:
-    def factory(email_sender: EmailSender | None = None, **settings_overrides: Any) -> FastAPI:
+    def factory(
+        email_sender: EmailSender | None = None,
+        integrations: IntegrationRuntime | None = None,
+        **settings_overrides: Any,
+    ) -> FastAPI:
         settings = make_settings(database_url=test_app_database_url, **settings_overrides)
         return create_app(
             settings=settings,
             database=app_database,
             rate_limiter=InMemoryRateLimiter(),
             email_sender=email_sender or outbox,
+            integrations=integrations,
         )
 
     return factory

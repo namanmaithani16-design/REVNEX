@@ -1,11 +1,11 @@
-import { Building2, Cable, History, Sparkles, Target, UserRound, Users } from 'lucide-react'
+import { Building2, History, Sparkles, Target, UserRound, Users } from 'lucide-react'
 import { useCallback } from 'react'
 import { Link } from 'react-router'
 
+import { IntegrationStatusPanel } from '../components/IntegrationStatusPanel'
 import { PageHeader } from '../components/PageHeader'
 import { SystemStatusPanel } from '../components/SystemStatusPanel'
 import { ErrorState } from '../components/crm/ListStates'
-import { Badge } from '../components/ui/Badge'
 import { EmptyState } from '../components/ui/EmptyState'
 import { Panel } from '../components/ui/Panel'
 import { LoadingBlock } from '../components/ui/Spinner'
@@ -16,15 +16,6 @@ import { useBackendHealth } from '../hooks/useBackendHealth'
 import { formatDateTime, LEAD_STATUSES, plural } from '../lib/labels'
 import { getDashboardSummary } from '../services/crmService'
 import { listAuditEvents } from '../services/organizationService'
-
-const PLANNED_INTEGRATIONS = [
-  { name: 'HubSpot', category: 'CRM' },
-  { name: 'Salesforce', category: 'CRM' },
-  { name: 'Gmail', category: 'Email' },
-  { name: 'Billing & subscriptions', category: 'Revenue' },
-  { name: 'Support platform', category: 'Support' },
-  { name: 'Product analytics', category: 'Usage' },
-] as const
 
 /** "company.created" -> "Company created" */
 function describeEvent(eventType: string): string {
@@ -142,19 +133,7 @@ export function OverviewPage() {
           />
         </Panel>
 
-        <Panel title="Integration Status" icon={Cable} className="lg:col-span-3">
-          <ul className="grid gap-x-8 divide-navy-700/70 sm:grid-cols-2 lg:grid-cols-3">
-            {PLANNED_INTEGRATIONS.map((integration) => (
-              <li key={integration.name} className="flex items-center justify-between gap-3 py-2.5 text-sm">
-                <span>
-                  <span className="text-slate-200">{integration.name}</span>
-                  <span className="ml-2 text-xs text-slate-500">{integration.category}</span>
-                </span>
-                <Badge tone="neutral">Not connected</Badge>
-              </li>
-            ))}
-          </ul>
-        </Panel>
+        {can('integrations:read') && <IntegrationStatusPanel />}
       </div>
     </>
   )

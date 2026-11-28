@@ -43,6 +43,12 @@ class Permission(StrEnum):
     # Set a record's owner to someone other than yourself.
     RECORDS_ASSIGN = "records:assign"
 
+    # Integrations (Sprint 3): see connections and sync history / run a sync /
+    # connect, disconnect and configure (this handles third-party credentials).
+    INTEGRATIONS_READ = "integrations:read"
+    INTEGRATIONS_SYNC = "integrations:sync"
+    INTEGRATIONS_MANAGE = "integrations:manage"
+
 
 _MEMBER = frozenset(
     {
@@ -56,6 +62,7 @@ _MEMBER = frozenset(
         Permission.LEADS_CREATE,
         Permission.LEADS_UPDATE_OWN,
         Permission.LEADS_CONVERT,
+        Permission.INTEGRATIONS_READ,
     }
 )
 _MANAGER = _MEMBER | {
@@ -66,12 +73,14 @@ _MANAGER = _MEMBER | {
     Permission.LEADS_UPDATE_ANY,
     Permission.LEADS_DELETE,
     Permission.RECORDS_ASSIGN,
+    Permission.INTEGRATIONS_SYNC,
 }
 _ADMIN = _MANAGER | {
     Permission.ORGANIZATION_UPDATE,
     Permission.MEMBERS_MANAGE,
     Permission.AUDIT_READ,
     Permission.COMPANIES_DELETE,
+    Permission.INTEGRATIONS_MANAGE,
 }
 _OWNER = _ADMIN | {Permission.MEMBERS_MANAGE_OWNERS}
 

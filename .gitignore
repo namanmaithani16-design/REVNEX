@@ -38,5 +38,9 @@ desktop.ini
 tmp/
 *.tmp
 
+# --- Database dumps & SQL exports (may contain real data) ------------------
+*.sql
+*.dump
+
 # --- Claude Code local settings ---------------------------------------------
 .claude/settings.local.json

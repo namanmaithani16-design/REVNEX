@@ -126,6 +126,29 @@ The helper functions turn "not set" and `''` into `NULL`, and anything that is n
 
 **Evidence:** `tests/integration/test_rls.py` (25 tests, run as `revnex_app` with raw SQL that bypasses every application filter), plus the whole integration suite, which runs the API under RLS.
 
+## 3c. Integration tables (Sprint 3, migrations 0004 + 0005)
+
+All nine are organization-owned, have **forced RLS** with per-command policies, and link to their connection with a composite foreign key `(organization_id, integration_connection_id) → integration_connections(organization_id, id)` (ON DELETE CASCADE). Like every business table, their unique keys **start with `organization_id`** (migration 0005; "connection" below means `organization_id, integration_connection_id`). The one deliberate exception is `integration_oauth_states.state_hash`, which is globally unique like the refresh/reset token hashes: a random secret's hash must identify exactly one pending flow in the whole system.
+
+| Table | Purpose | Notable constraints / privileges for `revnex_app` |
+|---|---|---|
+| `integration_connections` | One org's link to one external account | unique (org, provider, external_account_id): reconnecting reuses it; no DELETE |
+| `integration_credentials` | **AES-256-GCM ciphertext** of access/refresh tokens, expiry, key version | unique per connection; never returned by the API |
+| `integration_oauth_states` | Pending "Connect" clicks: state **hash**, encrypted PKCE verifier, expiry, used_at | RLS also requires `user_id = current user` |
+| `sync_jobs` | Durable job state, counters, attempts, back-off (`run_after`), heartbeat | partial unique index: one pending/running job per connection + object type |
+| `sync_cursors` | Incremental position per connection + object type | unique (connection, object type) |
+| `external_record_mappings` | External id → REVNEX record, plus `synced_values` for the three-way merge | unique (connection, object type, external id) |
+| `external_objects` | Staged deals/opportunities (allow-listed fields only) | unique (connection, object type, external id) |
+| `integration_events` | Integration timeline | SELECT + INSERT only (append-only) |
+| `webhook_events` | Verified webhook events (SHA-256 of the event, no payload) | unique (connection, external event id): replay protection |
+
+**Cross-tenant lookups (the only two).** Some questions span organizations by nature: "which connection does HubSpot portal 12345 belong to?" (webhooks) and "which jobs are due / stuck?" (the worker's sweeper). They are answered by two `SECURITY DEFINER` functions that return **identifiers only**:
+
+* `revnex_route_webhook(provider, external_account_id) → (connection_id, organization_id)` for active connections;
+* `revnex_integration_due_work(stale_before, now) → (kind, record_id, organization_id)` (due jobs, stale running jobs, scheduled connections, unqueued webhook events; max 500 each).
+
+Every actual read or write then happens in a session for that one organization, under RLS. Both functions have a fixed `search_path`, `EXECUTE` revoked from `PUBLIC` and granted only to `revnex_app`. The migration owner gets SELECT-only policies on the three tables they read, so they also work with a non-superuser owner.
+
 ## 4. Conventions
 
 | Convention | Choice |
@@ -154,7 +177,7 @@ cd backend
 
 alembic upgrade head                                  # apply all migrations as the OWNER (MIGRATION_DATABASE_URL); safe to repeat
 python -m app.db.provision                            # give revnex_app its password from DATABASE_URL (safe to repeat)
-alembic current                                       # should print: 0003 (head)
+alembic current                                       # should print: 0005 (head)
 alembic history                                       # list all revisions
 alembic check                                         # fails if models changed without a migration
 alembic revision --autogenerate -m "add opportunities"  # generate a new migration from model changes

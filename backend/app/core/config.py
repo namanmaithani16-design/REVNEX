@@ -134,6 +134,67 @@ class Settings(BaseSettings):
     auth_cleanup_retention_days: int = Field(default=7, ge=0, le=365)
     auth_cleanup_batch_size: int = Field(default=1000, ge=1, le=50000)
 
+    # --- Integrations (Sprint 3) ---------------------------------------------
+    # AES-256-GCM keys for OAuth tokens: "v1:<base64url 32 bytes>[,v2:...]".
+    # Generate one with: python -m app.modules.integrations.keys
+    # Must NOT be the JWT secret. Without it, integrations cannot be connected
+    # (there is no plaintext fallback).
+    integration_encryption_keys: SecretStr | None = None
+    # Version used for new encryptions (default: the highest version listed).
+    integration_encryption_active_key: str | None = None
+    # Where providers send the browser back after consent. It must be
+    # registered EXACTLY in the HubSpot app / Salesforce connected app.
+    # Default: FRONTEND_BASE_URL + /integrations/oauth/callback
+    integration_oauth_redirect_url: AnyHttpUrl | None = None
+    integration_oauth_state_ttl_minutes: int = Field(default=10, ge=1, le=60)
+    integration_http_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
+
+    hubspot_client_id: str | None = None
+    hubspot_client_secret: SecretStr | None = None
+    hubspot_scopes: str = (
+        "oauth crm.objects.companies.read crm.objects.contacts.read crm.objects.deals.read"
+    )
+    hubspot_authorize_url: AnyHttpUrl = AnyHttpUrl("https://app.hubspot.com/oauth/authorize")
+    hubspot_api_base_url: AnyHttpUrl = AnyHttpUrl("https://api.hubapi.com")
+    # The exact public URL configured as the webhook target in the HubSpot app
+    # (used to verify X-HubSpot-Signature-v3). Empty = webhooks not configured.
+    hubspot_webhook_target_url: AnyHttpUrl | None = None
+
+    salesforce_client_id: str | None = None
+    salesforce_client_secret: SecretStr | None = None
+    salesforce_scopes: str = "api refresh_token"
+    # https://login.salesforce.com, https://test.salesforce.com (sandboxes) or
+    # a My Domain URL https://<name>.my.salesforce.com
+    salesforce_login_url: AnyHttpUrl = AnyHttpUrl("https://login.salesforce.com")
+    salesforce_api_version: str = Field(default="v66.0", pattern=r"^v\d{2,3}\.0$")
+
+    # --- Background sync worker (python -m app.worker) -------------------------
+    sync_page_size: int = Field(default=100, ge=1, le=200)
+    sync_job_timeout_seconds: int = Field(default=1800, ge=30, le=86400)
+    sync_max_attempts: int = Field(default=5, ge=1, le=20)
+    sync_retry_base_seconds: int = Field(default=30, ge=1, le=3600)
+    sync_retry_max_seconds: int = Field(default=3600, ge=1, le=86400)
+    # A running job whose heartbeat is older than this is considered crashed
+    # and is retried.
+    sync_lease_seconds: int = Field(default=120, ge=10, le=3600)
+    worker_poll_seconds: float = Field(default=5.0, gt=0, le=60)
+    worker_concurrency: int = Field(default=2, ge=1, le=32)
+    worker_shutdown_grace_seconds: float = Field(default=30.0, ge=0, le=600)
+    integration_sync_rate_limit_per_hour: int = Field(default=60, ge=1, le=10000)
+
+    @field_validator(
+        "integration_oauth_redirect_url",
+        "hubspot_webhook_target_url",
+        "integration_encryption_active_key",
+        "hubspot_client_id",
+        "salesforce_client_id",
+        mode="before",
+    )
+    @classmethod
+    def _empty_is_unset(cls, value: object) -> object:
+        # Docker Compose passes unset optional variables as "".
+        return None if isinstance(value, str) and not value.strip() else value
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_cors_origins(cls, value: object) -> object:
@@ -181,6 +242,7 @@ class Settings(BaseSettings):
                 raise ValueError("JWT_SECRET_KEY is still the placeholder from .env.example.")
         if self.email_backend == "dev_outbox" and not local:
             raise ValueError("EMAIL_BACKEND=dev_outbox is only allowed in development/test.")
+        self._validate_integrations(local)
         if self.environment is not Environment.TEST and (
             self.password_hash_memory_kib < _OWASP_MIN_MEMORY_KIB
             or self.password_hash_time_cost < _OWASP_MIN_TIME_COST
@@ -190,6 +252,61 @@ class Settings(BaseSettings):
                 "weaker values are only allowed when ENVIRONMENT=test."
             )
         return self
+
+    def _validate_integrations(self, local: bool) -> None:
+        if self.integration_encryption_keys is not None:
+            from app.modules.integrations.crypto import parse_keys
+
+            raw = self.integration_encryption_keys.get_secret_value()
+            if not raw.strip():
+                self.integration_encryption_keys = None
+            else:
+                keys = parse_keys(raw)  # raises ValueError with a clear message
+                if (
+                    self.integration_encryption_active_key is not None
+                    and self.integration_encryption_active_key not in keys
+                ):
+                    raise ValueError(
+                        "INTEGRATION_ENCRYPTION_ACTIVE_KEY is not one of the configured keys."
+                    )
+                # Separate secrets for separate jobs: a leaked signing key must
+                # not also decrypt stored CRM credentials.
+                jwt_secret = self.jwt_secret_key.get_secret_value()
+                if jwt_secret in raw or jwt_secret.encode() in keys.values():
+                    raise ValueError(
+                        "INTEGRATION_ENCRYPTION_KEYS must not contain the JWT signing secret."
+                    )
+        redirect = self.oauth_redirect_url
+        providers_configured = bool(self.hubspot_client_id or self.salesforce_client_id)
+        if (
+            providers_configured
+            and redirect.scheme != "https"
+            and not (local and redirect.host in ("localhost", "127.0.0.1"))
+        ):
+            raise ValueError(
+                "The OAuth redirect URL must use https (http is allowed only for "
+                "localhost in development/test)."
+            )
+        host = self.salesforce_login_url.host or ""
+        if self.salesforce_login_url.scheme != "https" or not (
+            host in ("login.salesforce.com", "test.salesforce.com")
+            or host.endswith(".my.salesforce.com")
+        ):
+            raise ValueError(
+                "SALESFORCE_LOGIN_URL must be https://login.salesforce.com, "
+                "https://test.salesforce.com or https://<domain>.my.salesforce.com."
+            )
+        if self.hubspot_webhook_target_url is not None and (
+            self.hubspot_webhook_target_url.scheme != "https" and not local
+        ):
+            raise ValueError("HUBSPOT_WEBHOOK_TARGET_URL must use https.")
+
+    @property
+    def oauth_redirect_url(self) -> AnyHttpUrl:
+        if self.integration_oauth_redirect_url is not None:
+            return self.integration_oauth_redirect_url
+        base = str(self.frontend_base_url).rstrip("/")
+        return AnyHttpUrl(f"{base}/integrations/oauth/callback")
 
     @property
     def is_production(self) -> bool:

@@ -91,8 +91,8 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         label: 'Data & Integrations',
         path: '/integrations',
         icon: Cable,
-        available: false,
-        plannedSprint: 5,
+        available: true,
+        plannedSprint: 3,
         description: 'Connect CRM, email, billing, support and product analytics sources.',
       },
       {

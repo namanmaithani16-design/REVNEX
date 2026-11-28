@@ -153,6 +153,22 @@ Both clients are created once in `create_app()`, stored on `app.state`, and clos
   - Docker: `docker compose --profile app run --rm backend python -m app.modules.identity.cleanup`
   - Kubernetes (later): a `CronJob` running the same command.
 
+### Integrations and the background worker (Sprint 3)
+
+See **[integrations.md](integrations.md)** for the full design. In short:
+
+* **Provider adapters** (`providers/hubspot.py`, `providers/salesforce.py`) implement one interface (`providers/base.py`): OAuth URLs and token exchange/refresh/revoke, account discovery, paged record fetching, error normalization. They return records in a provider-neutral shape.
+* **Shared ingestion** (`ingestion.py`) validates with the API's own schemas, deduplicates by strong identifiers (domain/email, never names), and merges with a three-way rule that keeps edits made in REVNEX.
+* **Worker** (`python -m app.worker`): a separate process. PostgreSQL holds job state (`sync_jobs`); a Redis **stream** with a consumer group delivers "job X of organization Y is ready" (at-least-once; replays are harmless because the worker re-checks the job under RLS). A per-connection Redis lock, heartbeats, back-off retries and a sweeper (due retries, crashed jobs, schedules) make it reliable. ARQ was evaluated and not used: its current release pins `redis<6`, which conflicts with the project's Redis client.
+* **Credentials** are AES-256-GCM encrypted with versioned keys; the browser never sees a provider token.
+
+```
+ API (request) ──insert job──▶ PostgreSQL ◀──claim / progress / result── worker
+      │                                                                  ▲
+      └──XADD──▶ Redis stream ──XREADGROUP──────────────────────────────┘
+                  (+ per-connection lock)          provider APIs ◀──┘
+```
+
 ### Audit trail
 
 `record_event()` adds an `audit_events` row **in the same transaction** as the action (if the action rolls back, so does the event). Events cover registration, logins (success and failure), logout, refresh-token reuse, password reset/change, organization and membership changes, and create/update/delete/convert of companies, contacts and leads. Metadata holds only non-sensitive facts such as changed field *names*; keys like `password`, `token` or `secret` are refused.
@@ -175,6 +191,9 @@ Logs go to **standard output** as JSON (one line per event), which is what cloud
 They are kept separate on purpose. If the database blips, we want traffic paused (not ready), not the API container killed and restarted (not alive).
 
 ## 4. Frontend structure
+
+*Sprint 3 adds `pages/integrations/` (overview with provider cards, connection detail with sync history, OAuth callback page), `services/integrationService.ts`, and a real integration-status panel on the dashboard.*
+
 
 ```
 frontend/src/

@@ -171,6 +171,12 @@ jobs:
           grep -q '"database":"ok"' ready.json
           grep -q '"redis":"ok"' ready.json
           docker compose exec -T redis redis-cli ping
+          # Sprint 3: the integration worker is up (no HTTP; it must be running).
+          docker compose --profile app ps worker --format '{{.State}}' | grep -q running
+          # Sprint 3: integration endpoints answer honestly without provider credentials.
+          curl --fail --silent -H "Authorization: Bearer $token" http://127.0.0.1:3000/api/v1/auth/me > me.json
+          org=$(python3 -c "import json; print(json.load(open('me.json'))['memberships'][0]['organization_id'])")
+          curl --fail --silent -H "Authorization: Bearer $token" -H "X-Organization-ID: $org"             http://127.0.0.1:3000/api/v1/integrations/providers | grep -q '"configured":false'
           # Sprint 2.5: the backend container is connected as the restricted role.
           docker compose exec -T postgres psql -U revnex -d revnex -Atc \
             "SELECT count(*) FROM pg_stat_activity WHERE usename = 'revnex_app'" | grep -qv '^0$'

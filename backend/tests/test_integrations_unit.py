@@ -1,0 +1,566 @@
+"""Unit tests for the integration framework (no database; providers are MOCKED)."""
+
+import base64
+import hashlib
+import json
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+
+from app.core.config import Settings
+from app.modules.integrations.crypto import (
+    CredentialCipher,
+    DecryptionError,
+    DisabledCipher,
+    EncryptionNotConfiguredError,
+    build_cipher,
+    generate_key,
+    parse_keys,
+)
+from app.modules.integrations.jobs import backoff_seconds
+from app.modules.integrations.models import SyncObjectType
+from app.modules.integrations.providers.base import (
+    ConnectionAccess,
+    ProviderError,
+    ProviderErrorCode,
+)
+from app.modules.integrations.providers.hubspot import HubSpotProvider
+from app.modules.integrations.providers.salesforce import SalesforceProvider
+from app.modules.integrations.webhooks import (
+    WebhookRejectedError,
+    hubspot_signature,
+    parse_hubspot_events,
+    verify_hubspot_request,
+)
+from tests.conftest import TEST_JWT_SECRET, make_settings
+from tests.fake_crm import SF_INSTANCE, Failure, FakeCRM, sf_stamp
+
+KEY_1 = generate_key()
+KEY_2 = generate_key()
+
+
+def integration_settings(**overrides: object) -> Settings:
+    values: dict[str, object] = {
+        "hubspot_client_id": "hs-client",
+        "hubspot_client_secret": "hs-secret",
+        "salesforce_client_id": "sf-client",
+        "salesforce_client_secret": "sf-secret",
+        "integration_encryption_keys": f"v1:{KEY_1}",
+    }
+    values.update(overrides)
+    return make_settings(**values)
+
+
+@pytest.fixture
+def crm() -> FakeCRM:
+    return FakeCRM()
+
+
+@pytest.fixture
+async def http(crm: FakeCRM) -> AsyncIterator[httpx.AsyncClient]:
+    client = crm.client()
+    yield client
+    await client.aclose()
+
+
+# --- crypto ------------------------------------------------------------------------------
+
+
+def test_encryption_round_trip_and_aad_binding() -> None:
+    cipher = CredentialCipher(parse_keys(f"v1:{KEY_1}"), "v1")
+    sealed = cipher.encrypt("secret-token", aad="credential:A:access_token")
+    assert b"secret-token" not in sealed.ciphertext
+    assert sealed.key_version == "v1"
+    assert cipher.decrypt(sealed.ciphertext, key_version="v1", aad="credential:A:access_token") == (
+        "secret-token"
+    )
+    # Moved to another connection or field: refuses to decrypt.
+    with pytest.raises(DecryptionError):
+        cipher.decrypt(sealed.ciphertext, key_version="v1", aad="credential:B:access_token")
+    # Tampered ciphertext: refuses.
+    tampered = sealed.ciphertext[:-1] + bytes([sealed.ciphertext[-1] ^ 1])
+    with pytest.raises(DecryptionError):
+        cipher.decrypt(tampered, key_version="v1", aad="credential:A:access_token")
+    # Same plaintext twice -> different ciphertext (random nonce).
+    assert (
+        cipher.encrypt("secret-token", aad="x").ciphertext
+        != cipher.encrypt("secret-token", aad="x").ciphertext
+    )
+
+
+def test_key_rotation_keeps_old_ciphertext_readable() -> None:
+    old = CredentialCipher(parse_keys(f"v1:{KEY_1}"), "v1")
+    sealed = old.encrypt("token", aad="a")
+    rotated = CredentialCipher(parse_keys(f"v1:{KEY_1},v2:{KEY_2}"), "v2")
+    assert rotated.decrypt(sealed.ciphertext, key_version="v1", aad="a") == "token"
+    assert rotated.needs_reencryption("v1")
+    assert rotated.encrypt("token", aad="a").key_version == "v2"
+    removed = CredentialCipher(parse_keys(f"v2:{KEY_2}"), "v2")
+    with pytest.raises(DecryptionError):
+        removed.decrypt(sealed.ciphertext, key_version="v1", aad="a")
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ("v1:c2hvcnQ", "32 bytes"),  # valid base64url, only 5 bytes
+        ("v1:%%%", "base64url"),
+        ("nocolon", "look like"),
+        (f"v1:{KEY_1},v1:{KEY_2}", "twice"),
+        ("", "No encryption keys"),
+    ],
+)
+def test_bad_keys_are_rejected(raw: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        parse_keys(raw)
+
+
+def test_no_keys_means_no_storage_never_plaintext() -> None:
+    cipher = build_cipher(None, None)
+    assert isinstance(cipher, DisabledCipher)
+    with pytest.raises(EncryptionNotConfiguredError):
+        cipher.encrypt("token", aad="a")
+
+
+def test_config_rejects_unsafe_integration_settings() -> None:
+    # Reusing the JWT signing secret as an encryption key is refused.
+    with pytest.raises(ValueError, match=r"32 bytes|JWT"):
+        make_settings(integration_encryption_keys=f"v1:{TEST_JWT_SECRET}")
+    with pytest.raises(ValueError, match="ACTIVE_KEY"):
+        make_settings(
+            integration_encryption_keys=f"v1:{KEY_1}", integration_encryption_active_key="v9"
+        )
+    with pytest.raises(ValueError, match="https"):
+        make_settings(
+            environment="staging",
+            jwt_secret_key="x" * 40,
+            auth_cookie_secure=True,
+            email_backend="disabled",
+            password_hash_time_cost=3,
+            password_hash_memory_kib=65536,
+            integration_oauth_redirect_url="http://app.example.com/integrations/oauth/callback",
+            hubspot_client_id="hs-client",
+        )
+    with pytest.raises(ValueError, match="SALESFORCE_LOGIN_URL"):
+        make_settings(salesforce_login_url="https://evil.example.com")
+    settings = integration_settings()
+    assert str(settings.oauth_redirect_url) == "http://localhost:5173/integrations/oauth/callback"
+
+
+# --- HubSpot (mocked) -----------------------------------------------------------------------
+
+
+async def test_hubspot_authorization_url(http: httpx.AsyncClient) -> None:
+    provider = HubSpotProvider(http, integration_settings())
+    url = provider.authorization_url(
+        state="s" * 43, redirect_uri="http://localhost:5173/cb", code_challenge=None
+    )
+    parts = urlsplit(url)
+    query = parse_qs(parts.query)
+    assert (
+        f"{parts.scheme}://{parts.netloc}{parts.path}" == "https://app.hubspot.com/oauth/authorize"
+    )
+    assert query["client_id"] == ["hs-client"]
+    assert query["state"] == ["s" * 43]
+    assert "crm.objects.contacts.read" in query["scope"][0].split(" ")
+    assert "hs-secret" not in url
+
+
+async def test_hubspot_not_configured(http: httpx.AsyncClient) -> None:
+    provider = HubSpotProvider(http, make_settings())
+    assert not provider.is_configured()
+    with pytest.raises(ProviderError) as caught:
+        provider.authorization_url(state="x", redirect_uri="y", code_challenge=None)
+    assert caught.value.code is ProviderErrorCode.NOT_CONFIGURED
+
+
+async def test_hubspot_token_exchange_refresh_and_account(
+    crm: FakeCRM, http: httpx.AsyncClient
+) -> None:
+    provider = HubSpotProvider(http, integration_settings())
+    tokens = await provider.exchange_code(
+        code="good-code", redirect_uri="http://cb", code_verifier=None
+    )
+    assert tokens.access_token == "hs-access-1"
+    assert tokens.refresh_token == "hs-refresh-1"
+    assert tokens.expires_at is not None and tokens.expires_at > datetime.now(UTC)
+    assert "hs-access" not in repr(tokens)  # tokens never appear in logs/reprs
+    form = crm.hubspot.token_requests[0]
+    assert form["grant_type"] == "authorization_code" and form["redirect_uri"] == "http://cb"
+
+    account = await provider.fetch_account(ConnectionAccess(tokens.access_token, {}))
+    assert account.external_account_id == "12345"
+    assert account.name == "acme.hubspot.com"
+
+    refreshed = await provider.refresh("hs-refresh-1", {})
+    assert refreshed.access_token == "hs-access-2"
+    assert refreshed.refresh_token == "hs-refresh-1"
+
+    # A used / bad code and a revoked refresh token both mean "reconnect".
+    with pytest.raises(ProviderError) as bad_code:
+        await provider.exchange_code(code="good-code", redirect_uri="http://cb", code_verifier=None)
+    assert bad_code.value.code is ProviderErrorCode.AUTH_REVOKED
+    crm.hubspot.refresh_revoked = True
+    with pytest.raises(ProviderError) as revoked:
+        await provider.refresh("hs-refresh-1", {})
+    assert revoked.value.code is ProviderErrorCode.AUTH_REVOKED
+    assert not revoked.value.retryable
+
+
+async def test_hubspot_full_sync_paging_and_normalization(
+    crm: FakeCRM, http: httpx.AsyncClient
+) -> None:
+    now = datetime.now(UTC)
+    for i in range(5):
+        crm.hubspot.put(
+            "companies",
+            str(100 + i),
+            now,
+            name=f"Co {i}",
+            domain=f"co{i}.com",
+            industry="COMPUTER_SOFTWARE",
+            numberofemployees="42",
+        )
+    crm.hubspot.access_tokens.add("tok")
+    provider = HubSpotProvider(http, integration_settings())
+    access = ConnectionAccess("tok", {})
+    first = await provider.fetch_page(
+        access, SyncObjectType.COMPANY, since=None, page_token=None, page_size=2
+    )
+    assert [r.external_id for r in first.records] == ["100", "101"]
+    assert first.records[0].fields["industry"] == "Computer Software"
+    assert first.records[0].fields["employee_count"] == 42
+    assert first.next_page_token == "2"
+    seen = [r.external_id for r in first.records]
+    token = first.next_page_token
+    while token:
+        page = await provider.fetch_page(
+            access, SyncObjectType.COMPANY, since=None, page_token=token, page_size=2
+        )
+        seen += [r.external_id for r in page.records]
+        token = page.next_page_token
+    assert seen == ["100", "101", "102", "103", "104"]
+
+
+async def test_hubspot_incremental_search_and_result_cap(
+    crm: FakeCRM, http: httpx.AsyncClient
+) -> None:
+    old, new = datetime.now(UTC) - timedelta(days=3), datetime.now(UTC)
+    crm.hubspot.put("contacts", "1", old, firstname="Old", lastname="One")
+    crm.hubspot.put(
+        "contacts", "2", new, firstname="New", lastname="Two", associatedcompanyid="100"
+    )
+    crm.hubspot.access_tokens.add("tok")
+    provider = HubSpotProvider(http, integration_settings())
+    page = await provider.fetch_page(
+        ConnectionAccess("tok", {}),
+        SyncObjectType.CONTACT,
+        since=new - timedelta(seconds=1),
+        page_token=None,
+        page_size=50,
+    )
+    assert [r.external_id for r in page.records] == ["2"]
+    assert page.records[0].fields["company_external_id"] == "100"
+    assert ("POST", "/crm/v3/objects/contacts/search") in crm.hubspot.calls
+    # Near the 10,000-result cap the provider asks the engine to restart from the cursor.
+    for i in range(3):
+        crm.hubspot.put("contacts", f"x{i}", new, firstname="A", lastname="B")
+    capped = await provider.fetch_page(
+        ConnectionAccess("tok", {}),
+        SyncObjectType.CONTACT,
+        since=new - timedelta(seconds=1),
+        page_token="9950",
+        page_size=200,
+    )
+    assert capped.next_page_token is None
+
+
+async def test_hubspot_search_pages_with_an_integer_after(
+    crm: FakeCRM, http: httpx.AsyncClient
+) -> None:
+    # The fake rejects a string `after` (HubSpot's search guide: "format the
+    # value in the after parameter as an integer").
+    now = datetime.now(UTC)
+    for i in range(5):
+        when = now + timedelta(seconds=i)
+        crm.hubspot.put("contacts", f"c{i}", when, firstname="A", lastname="B")
+    crm.hubspot.access_tokens.add("tok")
+    provider = HubSpotProvider(http, integration_settings())
+    seen: list[str] = []
+    token: str | None = None
+    for _ in range(10):
+        page = await provider.fetch_page(
+            ConnectionAccess("tok", {}),
+            SyncObjectType.CONTACT,
+            since=now - timedelta(seconds=1),
+            page_token=token,
+            page_size=2,
+        )
+        seen += [r.external_id for r in page.records]
+        token = page.next_page_token
+        if token is None:
+            break
+    assert seen == ["c0", "c1", "c2", "c3", "c4"]
+    with pytest.raises(ProviderError) as bad:
+        await provider.fetch_page(
+            ConnectionAccess("tok", {}),
+            SyncObjectType.CONTACT,
+            since=now,
+            page_token="not-a-number",
+            page_size=2,
+        )
+    assert bad.value.code is ProviderErrorCode.INVALID_RESPONSE
+
+
+async def test_hubspot_errors_are_normalized(crm: FakeCRM, http: httpx.AsyncClient) -> None:
+    crm.hubspot.access_tokens.add("tok")
+    provider = HubSpotProvider(http, integration_settings())
+    access = ConnectionAccess("tok", {})
+    fetch = lambda: provider.fetch_page(  # noqa: E731
+        access, SyncObjectType.COMPANY, since=None, page_token=None, page_size=10
+    )
+    # Short rate limit: waited out transparently.
+    crm.hubspot.fail("/crm", 429, {"errorType": "RATE_LIMIT"}, **{"Retry-After": "0"})
+    assert (await fetch()).records == []
+    # Long rate limit: surfaced as retryable with the provider's delay.
+    crm.hubspot.fail("/crm", 429, {"errorType": "RATE_LIMIT"}, times=5, **{"Retry-After": "120"})
+    with pytest.raises(ProviderError) as limited:
+        await fetch()
+    assert limited.value.code is ProviderErrorCode.RATE_LIMITED
+    assert limited.value.retryable and limited.value.retry_after == 120
+    crm.hubspot.failures.clear()
+    for status, code in (
+        (401, ProviderErrorCode.UNAUTHORIZED),
+        (403, ProviderErrorCode.PERMISSION_DENIED),
+        (503, ProviderErrorCode.UNAVAILABLE),
+    ):
+        crm.hubspot.fail("/crm", status, {"category": "X", "message": "contains jane@example.com"})
+        with pytest.raises(ProviderError) as caught:
+            await fetch()
+        assert caught.value.code is code
+        assert "jane@example.com" not in caught.value.message  # never echo provider text
+    crm.hubspot.failures.append(("/crm", Failure(200, None)))
+    with pytest.raises(ProviderError) as invalid:
+        await fetch()
+    assert invalid.value.code is ProviderErrorCode.INVALID_RESPONSE
+
+
+async def test_network_failure_is_retryable(http: httpx.AsyncClient) -> None:
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(boom)) as client:
+        provider = HubSpotProvider(client, integration_settings())
+        with pytest.raises(ProviderError) as caught:
+            await provider.fetch_page(
+                ConnectionAccess("t", {}),
+                SyncObjectType.COMPANY,
+                since=None,
+                page_token=None,
+                page_size=1,
+            )
+    assert caught.value.code is ProviderErrorCode.UNAVAILABLE and caught.value.retryable
+
+
+# --- Salesforce (mocked) -----------------------------------------------------------------------
+
+
+async def test_salesforce_pkce_flow(crm: FakeCRM, http: httpx.AsyncClient) -> None:
+    provider = SalesforceProvider(http, integration_settings())
+    verifier = "v" * 64
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    )
+    url = provider.authorization_url(
+        state="state-value", redirect_uri="http://cb", code_challenge=challenge
+    )
+    query = parse_qs(urlsplit(url).query)
+    assert url.startswith("https://login.salesforce.com/services/oauth2/authorize?")
+    assert query["code_challenge"] == [challenge] and query["code_challenge_method"] == ["S256"]
+    assert query["response_type"] == ["code"]
+    with pytest.raises(ProviderError):
+        provider.authorization_url(state="s", redirect_uri="http://cb", code_challenge=None)
+
+    crm.salesforce.challenges.append(challenge)
+    tokens = await provider.exchange_code(
+        code="sf-code", redirect_uri="http://cb", code_verifier=verifier
+    )
+    assert tokens.metadata == {"instance_url": SF_INSTANCE}
+    assert tokens.expires_at is None  # Salesforce does not say; we refresh on 401
+    assert crm.salesforce.token_requests[0]["code_verifier"] == verifier
+    account = await provider.fetch_account(ConnectionAccess(tokens.access_token, tokens.metadata))
+    assert account.external_account_id == crm.salesforce.org_id and account.name == "Acme Inc"
+
+    # Wrong verifier -> rejected.
+    crm.salesforce.valid_codes.add("sf-code-2")
+    with pytest.raises(ProviderError) as wrong:
+        await provider.exchange_code(
+            code="sf-code-2", redirect_uri="http://cb", code_verifier="w" * 64
+        )
+    assert wrong.value.code is ProviderErrorCode.AUTH_REVOKED
+
+
+async def test_salesforce_rejects_foreign_instance_urls(
+    crm: FakeCRM, http: httpx.AsyncClient
+) -> None:
+    provider = SalesforceProvider(http, integration_settings())
+    crm.salesforce.instance_url = "https://evil.example.com"
+    verifier = "v" * 64
+    crm.salesforce.challenges.append(
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    )
+    with pytest.raises(ProviderError) as caught:
+        await provider.exchange_code(
+            code="sf-code", redirect_uri="http://cb", code_verifier=verifier
+        )
+    assert caught.value.code is ProviderErrorCode.INVALID_RESPONSE
+    with pytest.raises(ProviderError):
+        await provider.fetch_account(
+            ConnectionAccess("t", {"instance_url": "https://evil.example.com"})
+        )
+
+
+async def test_salesforce_query_paging_and_soql(crm: FakeCRM, http: httpx.AsyncClient) -> None:
+    now = datetime.now(UTC)
+    crm.salesforce.access_tokens.add("tok")
+    crm.salesforce.rows["Lead"] = [
+        {
+            "Id": f"00Q{i}",
+            "FirstName": "L",
+            "LastName": str(i),
+            "Company": "X",
+            "SystemModstamp": sf_stamp(now),
+            "IsConverted": i == 2,
+        }
+        for i in range(5)
+    ]
+    provider = SalesforceProvider(http, integration_settings())
+    access = ConnectionAccess("tok", {"instance_url": SF_INSTANCE})
+    ids: list[str] = []
+    page = await provider.fetch_page(
+        access, SyncObjectType.LEAD, since=None, page_token=None, page_size=100
+    )
+    ids += [r.external_id for r in page.records]
+    while page.next_page_token:
+        page = await provider.fetch_page(
+            access, SyncObjectType.LEAD, since=None, page_token=page.next_page_token, page_size=100
+        )
+        ids += [r.external_id for r in page.records]
+    assert ids == ["00Q0", "00Q1", "00Q3", "00Q4"]  # converted lead excluded
+    soql = crm.salesforce.queries[-1]
+    assert "IsConverted = false" in soql and "ORDER BY SystemModstamp ASC, Id ASC" in soql
+    incremental = provider.build_soql(
+        SyncObjectType.COMPANY, datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    )
+    assert "SystemModstamp >= 2026-01-02T03:04:05.000Z" in incremental
+    # A continuation URL pointing elsewhere is refused (no token sent anywhere else).
+    with pytest.raises(ProviderError):
+        await provider.fetch_page(
+            access,
+            SyncObjectType.LEAD,
+            since=None,
+            page_token="https://evil.example.com/x",
+            page_size=1,
+        )
+
+
+async def test_salesforce_errors(crm: FakeCRM, http: httpx.AsyncClient) -> None:
+    crm.salesforce.access_tokens.add("tok")
+    provider = SalesforceProvider(http, integration_settings())
+    access = ConnectionAccess("tok", {"instance_url": SF_INSTANCE})
+    crm.salesforce.fail(
+        "/services/data", 403, [{"errorCode": "REQUEST_LIMIT_EXCEEDED", "message": "x"}]
+    )
+    with pytest.raises(ProviderError) as limited:
+        await provider.fetch_page(
+            access, SyncObjectType.COMPANY, since=None, page_token=None, page_size=1
+        )
+    assert limited.value.code is ProviderErrorCode.RATE_LIMITED and limited.value.retryable
+    with pytest.raises(ProviderError) as expired:
+        await provider.fetch_page(
+            ConnectionAccess("expired", {"instance_url": SF_INSTANCE}),
+            SyncObjectType.COMPANY,
+            since=None,
+            page_token=None,
+            page_size=1,
+        )
+    assert expired.value.code is ProviderErrorCode.UNAUTHORIZED
+    with pytest.raises(ProviderError) as revoked:
+        await provider.refresh("not-the-refresh-token", {})
+    assert revoked.value.code is ProviderErrorCode.AUTH_REVOKED
+
+
+# --- webhooks -----------------------------------------------------------------------------
+
+
+def _signed(
+    body: bytes,
+    *,
+    secret: str = "hs-secret",  # noqa: S107 - fake test secret
+    ts: int | None = None,
+) -> tuple[str, str]:
+    timestamp = str(ts if ts is not None else int(datetime.now(UTC).timestamp() * 1000))
+    return hubspot_signature(
+        secret, "POST", "https://api.example.com/api/v1/webhooks/hubspot", body, timestamp
+    ), timestamp
+
+
+def test_hubspot_signature_verification() -> None:
+    body = json.dumps(
+        [{"eventId": 1, "portalId": 12345, "subscriptionType": "contact.creation"}]
+    ).encode()
+    signature, timestamp = _signed(body)
+    kwargs = {
+        "client_secret": "hs-secret",
+        "method": "POST",
+        "uri": "https://api.example.com/api/v1/webhooks/hubspot",
+    }
+    verify_hubspot_request(**kwargs, body=body, signature=signature, timestamp=timestamp)
+    with pytest.raises(WebhookRejectedError):  # tampered body
+        verify_hubspot_request(**kwargs, body=body + b" ", signature=signature, timestamp=timestamp)
+    with pytest.raises(WebhookRejectedError):  # wrong secret
+        bad, ts = _signed(body, secret="other")
+        verify_hubspot_request(**kwargs, body=body, signature=bad, timestamp=ts)
+    with pytest.raises(WebhookRejectedError):  # replay of an old request
+        old_ts = int((datetime.now(UTC) - timedelta(minutes=6)).timestamp() * 1000)
+        old, ts = _signed(body, ts=old_ts)
+        verify_hubspot_request(**kwargs, body=body, signature=old, timestamp=ts)
+    with pytest.raises(WebhookRejectedError):  # missing headers
+        verify_hubspot_request(**kwargs, body=body, signature=None, timestamp=None)
+    # HubSpot decodes some percent-encodings before signing.
+    encoded = hubspot_signature("s", "POST", "https://h/p%3Aa?x=1", b"", "1")
+    assert encoded == hubspot_signature("s", "POST", "https://h/p:a?x=1", b"", "1")
+
+
+def test_hubspot_event_parsing() -> None:
+    body = json.dumps(
+        [
+            {
+                "eventId": 1,
+                "portalId": 7,
+                "subscriptionType": "company.propertyChange",
+                "objectId": 9,
+            },
+            {"eventId": 2, "portalId": 7, "subscriptionType": "ticket.creation"},
+            {"portalId": 7},  # no event id: ignored
+        ]
+    ).encode()
+    events = parse_hubspot_events(body)
+    assert [(e.event_id, e.object_type) for e in events] == [
+        ("1", SyncObjectType.COMPANY),
+        ("2", None),
+    ]
+    assert len(events[0].payload_hash) == 64
+    with pytest.raises(ValueError):
+        parse_hubspot_events(b'{"not": "a list"}')
+
+
+def test_backoff_is_exponential_bounded_and_respects_retry_after() -> None:
+    settings = make_settings(sync_retry_base_seconds=10, sync_retry_max_seconds=100)
+    first, third = backoff_seconds(settings, 1, None), backoff_seconds(settings, 3, None)
+    assert 10 <= first <= 20 and 40 <= third <= 50
+    assert backoff_seconds(settings, 20, None) <= 110
+    assert backoff_seconds(settings, 1, 500) == 500

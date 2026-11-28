@@ -8,6 +8,8 @@ from app.modules.companies.router import router as companies_router
 from app.modules.contacts.router import router as contacts_router
 from app.modules.dashboard.router import router as dashboard_router
 from app.modules.identity.router import router as auth_router
+from app.modules.integrations.router import router as integrations_router
+from app.modules.integrations.router import webhook_router
 from app.modules.leads.router import router as leads_router
 from app.modules.organizations.router import router as organizations_router
 
@@ -21,6 +23,8 @@ def build_api_router(settings: Settings) -> APIRouter:
     api_router.include_router(contacts_router)
     api_router.include_router(leads_router)
     api_router.include_router(dashboard_router)
+    api_router.include_router(integrations_router)
+    api_router.include_router(webhook_router)
     # Development-only: config validation forbids dev_outbox outside dev/test.
     if settings.email_backend == "dev_outbox":
         api_router.include_router(dev.router)

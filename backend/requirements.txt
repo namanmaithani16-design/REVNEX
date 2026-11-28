@@ -12,3 +12,6 @@ redis==8.2.0
 argon2-cffi==25.1.0
 pyjwt==2.15.1
 email-validator==2.4.0
+# Sprint 3: integrations
+httpx==0.28.1
+cryptography==50.0.2

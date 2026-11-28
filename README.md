@@ -9,7 +9,7 @@ REVNEX is a multi-tenant B2B SaaS platform that will help revenue teams unify cu
 First Touch → Lead → Qualification → Opportunity → Customer → Onboarding → Adoption → Retention → Renewal
 ```
 
-> **Status: Sprint 2.5 — Security hardening** (awaiting owner review), on top of **Sprint 2 — Identity, multi-tenancy & core CRM**. Users can register, sign in, create and switch organizations, invite colleagues with roles, and manage companies, contacts and leads (including lead conversion). Every number on the dashboard comes from the selected organization's real data. Integrations, pipeline, AI agents and analytics are honest "coming soon" screens.
+> **Status: Sprint 3 — Data integrations** (awaiting owner review), on top of Sprint 2.5 (security hardening) and Sprint 2 (identity, multi-tenancy & core CRM). Users can register, sign in, create and switch organizations, invite colleagues with roles, and manage companies, contacts and leads (including lead conversion). Every number on the dashboard comes from the selected organization's real data. Integrations, pipeline, AI agents and analytics are honest "coming soon" screens.
 
 ## What works today
 
@@ -20,6 +20,7 @@ First Touch → Lead → Qualification → Opportunity → Customer → Onboardi
 | **Organizations** | Many organizations per user, organization switcher, invitations, Owner/Admin/Manager/Member roles, suspension, ownership transfer, last-owner protection |
 | **Tenant isolation** | Every request checks your membership; every query is scoped to the organization; PostgreSQL composite foreign keys reject cross-organization links; **PostgreSQL Row-Level Security** hides other organizations' rows from the API's restricted database role |
 | **Sessions** | See and sign out your devices; throttling after repeated failed sign-ins; cleanup command for expired sessions and tokens |
+| **Integrations** | Connect HubSpot or Salesforce (OAuth; tokens encrypted with AES-256-GCM); background worker imports companies, contacts, leads and deals without overwriting REVNEX edits; sync history, retries, scheduled syncs, verified HubSpot webhooks. Verified against **mocked** providers; see [docs/integrations.md](docs/integrations.md) to connect real accounts |
 | **CRM** | Companies, contacts and leads with search, filters, sorting, pagination; duplicate detection by domain/email; transactional lead → contact (+ company) conversion |
 
 ---
@@ -68,6 +69,7 @@ py -3.13 -m venv .venv
 pip install -r requirements-dev.txt
 alembic upgrade head                                # as the database owner
 python -m app.db.provision                          # restricted API role gets its password
+# (optional) background worker for integrations, in another terminal: python -m app.worker
 uvicorn app.main:create_app --factory --reload      # http://localhost:8000/docs
 
 # 4. Frontend (new terminal)

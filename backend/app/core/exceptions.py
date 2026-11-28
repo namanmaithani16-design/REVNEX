@@ -42,6 +42,11 @@ class AppError(Exception):
             self.code = code
         self.headers = headers or {}
 
+    def with_status(self, status_code: int) -> "AppError":
+        """Same error, different HTTP status (for one-off cases without a subclass)."""
+        self.status_code = status_code
+        return self
+
 
 class NotFoundError(AppError):
     status_code = status.HTTP_404_NOT_FOUND

@@ -19,6 +19,9 @@ import { RegisterPage } from '../pages/auth/RegisterPage'
 import { ResetPasswordPage } from '../pages/auth/ResetPasswordPage'
 import { EditLeadPage, LeadDetailPage, LeadsPage, NewLeadPage } from '../pages/leads/LeadPages'
 import { NotFoundPage } from '../pages/NotFoundPage'
+import { IntegrationDetailPage } from '../pages/integrations/IntegrationDetailPage'
+import { IntegrationsPage } from '../pages/integrations/IntegrationsPage'
+import { OAuthCallbackPage } from '../pages/integrations/OAuthCallbackPage'
 import { OnboardingPage } from '../pages/OnboardingPage'
 import { OverviewPage } from '../pages/OverviewPage'
 import { SettingsPage } from '../pages/settings/SettingsPage'
@@ -70,6 +73,9 @@ export const routes: RouteObject[] = [
               { path: 'leads/:leadId', element: <LeadDetailPage /> },
               { path: 'leads/:leadId/edit', element: <EditLeadPage /> },
               { path: 'settings', element: <SettingsPage /> },
+              { path: 'integrations', element: <IntegrationsPage /> },
+              { path: 'integrations/oauth/callback', element: <OAuthCallbackPage /> },
+              { path: 'integrations/:connectionId', element: <IntegrationDetailPage /> },
               // Sections not built yet show an honest "coming soon" page.
               ...NAV_ITEMS.filter((item) => !item.available).map((item) => ({
                 path: item.path.replace(/^\//, ''),

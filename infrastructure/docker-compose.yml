@@ -38,6 +38,14 @@ x-backend-environment: &backend-environment
   AUTH_COOKIE_SECURE: "false"
   EMAIL_BACKEND: ${EMAIL_BACKEND:-dev_outbox}
   FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-http://localhost:3000}
+  # Integrations (Sprint 3). Empty = not configured (the UI says so honestly).
+  INTEGRATION_ENCRYPTION_KEYS: ${INTEGRATION_ENCRYPTION_KEYS:-}
+  HUBSPOT_CLIENT_ID: ${HUBSPOT_CLIENT_ID:-}
+  HUBSPOT_CLIENT_SECRET: ${HUBSPOT_CLIENT_SECRET:-}
+  HUBSPOT_WEBHOOK_TARGET_URL: ${HUBSPOT_WEBHOOK_TARGET_URL:-}
+  SALESFORCE_CLIENT_ID: ${SALESFORCE_CLIENT_ID:-}
+  SALESFORCE_CLIENT_SECRET: ${SALESFORCE_CLIENT_SECRET:-}
+  SALESFORCE_LOGIN_URL: ${SALESFORCE_LOGIN_URL:-https://login.salesforce.com}
 
 services:
   postgres:
@@ -105,6 +113,28 @@ services:
     ports:
       # Published for Swagger docs at http://localhost:8000/docs during development.
       - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
+
+  # Background worker: integration syncs and webhook processing (Sprint 3).
+  # Same image and the same RESTRICTED database role as the API.
+  worker:
+    profiles: ["app"]
+    build:
+      context: ../backend
+    image: revnex-backend:local
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    environment: *backend-environment
+    # Graceful shutdown: current jobs get WORKER_SHUTDOWN_GRACE_SECONDS.
+    stop_grace_period: 40s
+    # The image's HTTP healthcheck is for the API; the worker serves no HTTP.
+    # Liveness is visible through job heartbeats (stale jobs are retried).
+    healthcheck:
+      disable: true
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
 
   frontend:
     profiles: ["app"]

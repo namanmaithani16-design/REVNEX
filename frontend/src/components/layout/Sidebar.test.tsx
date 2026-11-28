@@ -41,8 +41,8 @@ describe('Sidebar', () => {
     renderSidebar()
     const unavailable = NAV_ITEMS.filter((item) => !item.available)
     expect(screen.getAllByText('Soon')).toHaveLength(unavailable.length)
-    // Sprint 2 sections are built: plain links without a "Soon" badge.
-    for (const name of ['Overview', 'Companies', 'Leads & Contacts', 'Settings']) {
+    // Built sections (Sprints 1-3): plain links without a "Soon" badge.
+    for (const name of ['Overview', 'Companies', 'Leads & Contacts', 'Data & Integrations', 'Settings']) {
       expect(screen.getByRole('link', { name: new RegExp(`^${name}$`) })).toBeInTheDocument()
     }
     // Unbuilt sections still say when they arrive.

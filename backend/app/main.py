@@ -27,6 +27,8 @@ from app.core.rate_limit import InMemoryRateLimiter, RateLimiter, RedisRateLimit
 from app.db.session import Database
 from app.modules.identity.router import CSRF_HEADER
 from app.modules.identity.security import PasswordService, TokenService
+from app.modules.integrations.jobs import IntegrationRuntime
+from app.modules.integrations.runtime import build_runtime
 from app.modules.organizations.dependencies import ORGANIZATION_HEADER
 from app.schemas.system import RootResponse
 
@@ -39,6 +41,7 @@ def create_app(
     redis: RedisClient | None = None,
     rate_limiter: RateLimiter | None = None,
     email_sender: EmailSender | None = None,
+    integrations: IntegrationRuntime | None = None,
 ) -> FastAPI:
     """Build the application. Tests pass their own dependencies.
 
@@ -58,6 +61,8 @@ def create_app(
         )
         # No tables are created here: schema changes go through Alembic only.
         yield
+        if app.state.integration_http is not None:
+            await app.state.integration_http.aclose()
         await app.state.database.dispose()
         if app.state.redis is not None:
             await app.state.redis.close()
@@ -84,6 +89,15 @@ def create_app(
     app.state.email_sender = email_sender or build_email_sender(settings)
     app.state.password_service = PasswordService(settings)
     app.state.token_service = TokenService(settings)
+    # Integrations: provider registry, credential cipher, Redis work queue.
+    if integrations is None:
+        # No Redis (or a test double without a raw client) -> no work queue:
+        # sync endpoints then answer 503 instead of pretending to queue work.
+        redis_client = getattr(app.state.redis, "client", None)
+        integrations, app.state.integration_http = build_runtime(settings, redis_client)
+    else:
+        app.state.integration_http = None  # owned by the caller (tests)
+    app.state.integrations = integrations
     app.dependency_overrides[get_settings] = lambda: settings
 
     # Middleware added last runs first (outermost). CORS wraps RequestContext,

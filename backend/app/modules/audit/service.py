@@ -48,6 +48,11 @@ class AuditEventType(StrEnum):
     LEAD_UPDATED = "lead.updated"
     LEAD_DELETED = "lead.deleted"
     LEAD_CONVERTED = "lead.converted"
+    INTEGRATION_CONNECT_STARTED = "integration.connect_started"
+    INTEGRATION_CONNECTED = "integration.connected"
+    INTEGRATION_UPDATED = "integration.updated"
+    INTEGRATION_DISCONNECTED = "integration.disconnected"
+    INTEGRATION_SYNC_REQUESTED = "integration.sync_requested"
 
 
 def _check_metadata(metadata: dict[str, Any]) -> dict[str, Any]:

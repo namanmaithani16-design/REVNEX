@@ -20,6 +20,8 @@ The owner is learning GTM engineering. When explaining decisions, keep it short 
 - `backend/app/db/tenancy.py`: transaction-local tenant context for PostgreSQL Row-Level Security (`set_current_user`, `set_current_organization`)
 - `backend/app/db/provision.py`: `python -m app.db.provision` gives the runtime role `revnex_app` its password
 - `backend/app/modules/identity/cleanup.py`: `python -m app.modules.identity.cleanup` (expired sessions/tokens)
+- `backend/app/modules/integrations/`: CRM connectors. `providers/` (one file per provider + `base.py` interface + `registry.py`), `crypto.py` (AES-GCM), `credentials.py`, `ingestion.py` (provider-neutral), `jobs.py`/`sync.py`/`queue.py`/`worker.py` (Redis-stream worker), `webhooks.py`. See docs/integrations.md
+- `backend/app/worker.py`: `python -m app.worker` (background worker process)
 - `backend/alembic/`: async migrations; the URL comes from settings, never from `alembic.ini`
 - `frontend/src/app/`: config, navigation (single source of truth for sidebar + routes), routes, providers
 - `frontend/src/services/`: the only place that calls the API (`apiClient` adds the bearer token and `X-Organization-ID`, and refreshes once on 401)
@@ -36,6 +38,7 @@ alembic revision --autogenerate -m "message"   # then read it; `alembic check` m
 ```
 Integration tests need `REVNEX_TEST_DATABASE_URL` (the owner) and `REVNEX_TEST_APP_DATABASE_URL` (role `revnex_app`), both pointing at a database whose name ends in `_test` (local: `revnex_test` in Docker PostgreSQL), and `REVNEX_TEST_REDIS_URL` (`redis://127.0.0.1:6379/15`).
 Alembic uses `MIGRATION_DATABASE_URL` (owner); the API uses `DATABASE_URL` (`revnex_app`). After migrating, run `python -m app.db.provision`.
+Worker: `python -m app.worker` (needs `REDIS_URL`). Integration tests also need `REVNEX_TEST_REDIS_URL`.
 Frontend (in `frontend/`):
 ```
 npm run lint && npm run typecheck && npm test && npm run build
@@ -65,6 +68,7 @@ docker compose --profile app up -d --build
 - **Integration tests**: `pytest -m integration` needs `REVNEX_TEST_DATABASE_URL` / `REVNEX_TEST_REDIS_URL`; CI fails if they skip.
 - **Ports**: Docker PostgreSQL is on host port **5433** (the dev machine has a native PostgreSQL 18 on 5432).
 - **Frontend**: no `any`; components never read `import.meta.env` directly (use `app/config.ts`); API calls go through `services/`. Never store tokens or passwords in `localStorage` (the access token lives in memory in `services/session.ts`). Route guards and permission checks in the UI are convenience only.
+- **Integrations**: provider-specific code only in `providers/<name>.py`; shared code uses the neutral types in `providers/base.py`. Never store or log tokens in plaintext (use `credentials.py`), never return them from the API, never put provider response bodies into errors/logs. Long provider calls run in the worker, never in a request handler (exception: the short OAuth exchange and connection test). The worker must load jobs inside the organization named in the message (RLS); cross-tenant lookups only via the two `SECURITY DEFINER` routing functions. Tests use `tests/fake_crm.py` (mocked providers): never claim live-provider verification without a real account.
 - **AI agents (future)**: tool calls must be allow-listed, traced, and require human approval for external side effects.
 - Keep tests honest: do not weaken assertions to make tests pass.
 - Integration tests refuse databases whose name does not end in `_test`; never point them at a real database.

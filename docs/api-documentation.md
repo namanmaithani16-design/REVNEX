@@ -146,6 +146,9 @@ The id sent by the client is only a request, never proof. If you are not a membe
 | Delete companies | ✅ | ✅ | ❌ | ❌ |
 | Edit organization settings; invite/suspend/remove members; change roles; read the audit log | ✅ | ✅ | ❌ | ❌ |
 | Grant or remove the **Owner** role (ownership transfer) | ✅ | ❌ | ❌ | ❌ |
+| View integrations, sync history and events (`integrations:read`) | ✅ | ✅ | ✅ | ✅ |
+| Run, cancel and test syncs (`integrations:sync`) | ✅ | ✅ | ✅ | ❌ |
+| Connect, disconnect and schedule integrations (`integrations:manage`) | ✅ | ✅ | ❌ | ❌ |
 
 Protections that apply to everyone, including Owners:
 
@@ -249,6 +252,31 @@ Response: `{ "lead", "contact", "company", "created_contact", "created_company" 
 ```
 
 ---
+
+## 5a. Integrations (Sprint 3)
+
+All under `/api/v1/integrations`, organization-scoped (`X-Organization-ID`). **No response ever contains an OAuth token.** Full design: [integrations.md](integrations.md).
+
+| Method & path | Permission | Purpose |
+|---|---|---|
+| `GET /integrations/providers` | read | Connectors with `configured` / `encryption_configured` flags (honest "setup required") |
+| `GET /integrations` | read | This organization's connections, with record counts and the latest job |
+| `POST /integrations/{provider}/connect` `{connection_name?}` | manage | Start OAuth: returns `authorization_url` (state stored server-side, single use, 10 min) |
+| `POST /integrations/{provider}/callback` `{code, state}` | manage | Finish OAuth from the REVNEX callback page (same user + organization required) → `201` connection |
+| `GET /integrations/{id}` | read | One connection (non-secret `details`: hub domain / instance URL / scopes) |
+| `PATCH /integrations/{id}` `{connection_name?, sync_interval_minutes?}` | manage | Rename; schedule (15–10080 min or `null` = manual) |
+| `DELETE /integrations/{id}` | manage | Revoke at the provider (best effort), delete credentials, cancel pending jobs → `204`. Imported data is kept |
+| `POST /integrations/{id}/test` | sync | Verify the credentials with the provider |
+| `POST /integrations/{id}/sync` `{object_types?, sync_type: full\|incremental}` | sync | Queue background jobs → `202 {jobs, already_queued}` |
+| `GET /integrations/{id}/sync-jobs` | read | Paginated job history with counters and sanitized error summaries |
+| `POST /integrations/{id}/sync-jobs/{job_id}/cancel` | sync | Cancel a pending job / stop a running one after its current page |
+| `GET /integrations/{id}/events` | read | Integration timeline |
+| `GET /integrations/{id}/objects` | read | Supported object types, linked-record counts, cursors |
+| `GET /integrations/{id}/external-records?object_type=deal` | read | Staged deals / opportunities |
+| `POST /webhooks/hubspot` | *signature* | HubSpot v3-signed change notifications → `{accepted, duplicates, unrouted}`; `401` if unsigned/stale |
+| `POST /webhooks/salesforce` | — | `501`: Salesforce callbacks cannot be verified (see integrations.md) |
+
+Integration error codes: `integration_not_configured` (503), `provider_error` / `provider_authorization_failed` / `provider_rate_limited` (502), `invalid_oauth_state` (400), `unsupported_object_type` (400), `integration_disconnected` / `integration_reauth_required` / `sync_job_finished` (409), `invalid_signature` (401), `webhook_not_supported` (501).
 
 ## 6. System endpoints
 

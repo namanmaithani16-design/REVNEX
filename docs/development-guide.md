@@ -152,6 +152,13 @@ Open **http://localhost:5173** (use `localhost`, not `127.0.0.1`, so the page an
 
 **Trying the password reset locally:** with `EMAIL_BACKEND=dev_outbox`, request a reset on the "Forgot password" page, then open **http://localhost:5173/dev/outbox** and click the link. No real email is sent.
 
+**Integrations** (optional; see [integrations.md](integrations.md)):
+```powershell
+python -m app.modules.integrations.keys   # prints "v1:<key>": put it in INTEGRATION_ENCRYPTION_KEYS (backend\.env and root .env)
+python -m app.worker                      # background worker (another terminal; needs REDIS_URL)
+```
+Without HubSpot/Salesforce app credentials the Data & Integrations page honestly shows **Setup required**.
+
 **Session cleanup** (expired sessions and tokens; schedule it hourly, see [architecture.md](architecture.md#sessions-devices-and-cleanup-sprint-25)):
 ```powershell
 python -m app.modules.identity.cleanup   # prints how many rows were deleted; safe to repeat
@@ -250,6 +257,8 @@ alembic upgrade head
 | `alembic`: `MIGRATION_DATABASE_URL is not set` | Migrations run as the owner, not the API role | Add `MIGRATION_DATABASE_URL` to `backend\.env` |
 | API: `permission denied for table …` | A new table's migration forgot `GRANT … TO revnex_app` | Add the grant in the migration (database-design.md, "How to add a table") |
 | `429 login_throttled` | 5 failed sign-ins for that email in 15 minutes | Wait for `Retry-After`, or reset the password (clears it) |
+| Integrations page: **Setup required** | No OAuth app credentials or no `INTEGRATION_ENCRYPTION_KEYS` | See [integrations.md](integrations.md) sections 5–7 |
+| Sync stays **Queued** | The worker is not running | `python -m app.worker` |
 | Vitest: every file fails with "failed to find the current suite" (in `src/test/setup.ts`) | The terminal's current folder starts with a lowercase drive letter (`c:\…`), so Node loads two copies of Vitest | `cd C:\Users\…\REVNEX\frontend` (uppercase `C:`) and run `npm test` again |
 | `alembic check` reports new operations | A model changed without a migration | `alembic revision --autogenerate -m "…"`, review, commit |
 | `docker` is not recognized | Docker Desktop not installed, or terminal opened before install | Install it (section 1), start it, open a **new** terminal |
