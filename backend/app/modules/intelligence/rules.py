@@ -312,6 +312,11 @@ class CompanyPriority:
 
 
 def _aware(value: datetime) -> datetime:
+    # Fast path (Sprint 4E-3a): a value already in UTC is returned as is, which is
+    # exactly what ``astimezone(UTC)`` returns for it (same object), so the result
+    # is identical. Naive values and other zones take the original path.
+    if value.tzinfo is UTC:
+        return value
     if value.tzinfo is None:
         raise ValueError("naive datetimes are not allowed; pass timezone-aware UTC values")
     return value.astimezone(UTC)
@@ -356,11 +361,15 @@ def _label(signal_type: str) -> str:
     return signal_type.replace("_", " ").capitalize()
 
 
+# Built once (it was rebuilt on every call). Later dictionaries win on shared
+# names, exactly as in the original ``{**urgency, **importance, **engagement}``.
+_REASON_LEVEL_RANK: dict[str, int] = {**_URGENCY_RANK, **_IMPORTANCE_RANK, **_ENGAGEMENT_RANK}
+
+
 def _reason_key(reason: Reason) -> tuple[Any, ...]:
-    rank = {**_URGENCY_RANK, **_IMPORTANCE_RANK, **_ENGAGEMENT_RANK}
     return (
         not reason.contributes,
-        rank.get(reason.level, 99),
+        _REASON_LEVEL_RANK.get(reason.level, 99),
         reason.code,
         tuple(str(e.id) for e in reason.evidence),
     )

@@ -6,7 +6,8 @@ the conflict case (section F5) it pins.
 
 import uuid
 from collections.abc import Sequence
-from datetime import UTC, date, datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -990,3 +991,148 @@ def test_signals_of_other_companies_are_ignored() -> None:
 def test_naive_datetimes_are_refused() -> None:
     with pytest.raises(ValueError, match="naive"):
         evaluate([], [], now=NOW.replace(tzinfo=None))
+
+
+# --- Sprint 4E-3a performance: behaviour-preserving helpers
+
+
+_ZONES = (
+    timezone(timedelta(hours=5, minutes=30)),
+    timezone(timedelta(hours=-8)),
+    # Zero offset but NOT the datetime.UTC singleton (timezone(timedelta(0)) without a
+    # name IS the singleton), so it must take the conversion path, not the fast path.
+    timezone(timedelta(0), "GMT"),
+)
+
+
+def test_the_zero_offset_zone_is_not_the_utc_singleton() -> None:
+    assert _ZONES[2] is not UTC and _ZONES[2].utcoffset(None) == timedelta(0)
+
+
+def test_aware_returns_utc_values_unchanged() -> None:
+    assert rules._aware(NOW) is NOW  # the fast path: same object, as astimezone(UTC) gives
+    assert NOW.astimezone(UTC) is NOW  # ...which is what the original code returned
+
+
+@pytest.mark.parametrize("zone", _ZONES)
+def test_aware_converts_other_zones_to_utc(zone: timezone) -> None:
+    value = NOW.astimezone(zone)
+    result = rules._aware(value)
+    assert result == NOW and result.tzinfo is UTC
+    assert repr(result) == repr(value.astimezone(UTC)) and result.isoformat() == NOW.isoformat()
+
+
+@pytest.mark.parametrize(
+    "naive",
+    [
+        NOW.replace(tzinfo=None),
+        datetime(2026, 1, 1),  # deliberately naive
+    ],
+)
+def test_aware_still_refuses_naive_values(naive: datetime) -> None:
+    with pytest.raises(ValueError, match="naive"):
+        rules._aware(naive)
+    # Also when only ONE input deep inside an evaluation is naive (here an expiry).
+    naive_expiry = SignalFacts(
+        _id(1), COMPANY, None, "manual", "other", "low", "low", "active", NOW - D, naive
+    )
+    with pytest.raises(ValueError, match="naive"):
+        evaluate([], [naive_expiry])
+
+
+def _rich_inputs(
+    zone: timezone | None,
+) -> tuple[list[OpportunityFacts], list[SignalFacts], SnapshotFacts, ActivityFacts, datetime]:
+    """One fixture touching every datetime input; ``zone`` re-expresses them all."""
+
+    def t(value: datetime) -> datetime:
+        return value.astimezone(zone) if zone else value
+
+    opportunities = [
+        opp(id=_id(1), name="A", probability="80", amount="250.00", close_in=10),
+        opp(id=_id(2), name="B", probability="90", amount="50.00", close_in=None),
+        opp(id=_id(3), name="C", probability="10", close_in=-3, last_activity_at=t(NOW - 2 * D)),
+        opp(id=_id(4), name="D", probability="75", close_in=20, last_activity_at=t(NOW - 40 * D)),
+    ]
+    signals = [
+        replace(
+            sig("inbound_interest", id=_id(10), latest_inbound_at=t(NOW - D)),
+            observed_at=t(NOW - 2 * D),
+            last_observed_at=t(NOW - D),
+            expires_at=t(NOW + 3 * D),
+        ),
+        replace(sig("budget_confirmed", id=_id(11), severity="high", opportunity_id=_id(1))),
+        replace(sig("engagement_rising", id=_id(12)), observed_at=t(NOW - 5 * D)),
+        replace(sig("competitor_evaluation", id=_id(13)), expires_at=t(NOW + 2 * D)),
+        replace(sig("hiring", id=_id(14)), expires_at=t(NOW - D)),  # expired
+    ]
+    snap = SnapshotFacts(_id(20), "scored", 80, "high", "normal", t(NOW - 3 * D), t(NOW - 3 * D))
+    activity = ActivityFacts(
+        last_completed_at=t(NOW - 2 * D),
+        last_outbound_at=t(NOW - 3 * D),
+        last_meeting_at=t(NOW - 10 * D),
+        next_meeting_at=None,
+        has_counted_activity_in_window=True,
+    )
+    return opportunities, signals, snap, activity, t(NOW)
+
+
+@pytest.mark.parametrize("zone", _ZONES)
+def test_non_utc_inputs_give_exactly_the_utc_results(zone: timezone) -> None:
+    """The same instants expressed in another zone yield identical results
+    (every datetime is normalized to UTC before it is compared or returned)."""
+    reference = _rich_inputs(None)
+    shifted = _rich_inputs(zone)
+    assert shifted[4].tzinfo is not UTC  # the inputs really are in another zone
+    results = [
+        evaluate(opps, signals, snap=snap, activity=activity, now=now)
+        for opps, signals, snap, activity, now in (reference, shifted)
+    ]
+    assert repr(results[0]) == repr(results[1])  # byte-identical, incl. evidence text
+    company, opportunities = results[0]
+    assert company.tier != "none" and company.actions and len(opportunities) == 4
+
+
+def _original_reason_key(reason: rules.Reason) -> tuple[Any, ...]:
+    """The pre-4E-3a implementation, kept verbatim as the reference."""
+    rank = {**rules._URGENCY_RANK, **rules._IMPORTANCE_RANK, **rules._ENGAGEMENT_RANK}
+    return (
+        not reason.contributes,
+        rank.get(reason.level, 99),
+        reason.code,
+        tuple(str(e.id) for e in reason.evidence),
+    )
+
+
+def test_reason_key_is_identical_to_the_original() -> None:
+    levels = (
+        *rules.URGENCY_LEVELS,
+        *rules.IMPORTANCE_LEVELS,
+        *rules.ENGAGEMENT_LEVELS,
+        "not-a-level",
+    )
+    assert rules._REASON_LEVEL_RANK == {
+        **rules._URGENCY_RANK,
+        **rules._IMPORTANCE_RANK,
+        **rules._ENGAGEMENT_RANK,
+    }
+    reasons = [
+        rules.Reason(
+            code=code,
+            dimension="urgency",
+            level=level,
+            text="t",
+            evidence=evidence,
+            contributes=contributes,
+        )
+        for level in levels
+        for contributes in (True, False)
+        for code in ("b_code", "a_code")
+        for evidence in ((), (rules.Evidence("signal", _id(2)), rules.Evidence("signal", _id(1))))
+    ]
+    for reason in reasons:
+        assert rules._reason_key(reason) == _original_reason_key(reason)
+    assert sorted(reasons, key=rules._reason_key) == sorted(reasons, key=_original_reason_key)
+    # Shared names keep the LAST dictionary's rank ("unknown" -> engagement, "none" -> importance).
+    assert rules._REASON_LEVEL_RANK["unknown"] == rules._ENGAGEMENT_RANK["unknown"]
+    assert rules._REASON_LEVEL_RANK["none"] == rules._IMPORTANCE_RANK["none"]

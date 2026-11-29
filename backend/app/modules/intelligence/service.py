@@ -1,44 +1,49 @@
-"""Intelligence service (Sprint 4E-2): fetch facts, evaluate priority-v1.
+"""Intelligence service (Sprint 4E-2, shared loader Sprint 4E-3a).
 
 A read-side composition layer. It fetches already-stored facts (companies,
 open opportunities, effective buying signals, the latest engagement-v1
 snapshot, activity dates, per-currency amount thresholds) with a FIXED number
-of set-based queries, converts them into the pure input dataclasses of
-``rules.py`` and calls the rules. It never writes and never recomputes
-engagement for prioritization (the latest snapshot is the input; the company
-detail also returns a fresh engagement-v1 computation, labelled, for
-comparison only).
+of set-based queries, groups them per company in Python, converts them into
+the pure input dataclasses of ``rules.py`` and calls the rules. It never
+writes and never recomputes engagement for prioritization (the latest
+snapshot is the input; the company detail also returns a fresh engagement-v1
+computation, labelled, for comparison only).
 
 Every query filters on the caller's organization explicitly AND runs in the
 caller's tenant session (Row-Level Security). One ``now`` per request is
 passed through the whole evaluation.
 
-Queries for one company (independent of how many opportunities, signals or
-activities it has; no N+1):
-  Q1 company (via the companies service, 404 outside the organization)
-  Q2 latest engagement-v1 snapshot
-  Q3 effective signals (active, not expired at ``now``)
-  Q4 open opportunities
-  Q5 activity facts (one aggregate with FILTER clauses)
-  Q6 last completed activity per open opportunity (one GROUP BY)
-  Q7 amount thresholds for the currencies involved (percentile_disc)
+Shared loader ``load_intelligence_facts`` (organization-wide, or narrowed to
+one company with ``company_id``). Always exactly SEVEN queries, whatever the
+number of companies, opportunities, signals or activities (no N+1):
+  L1 companies                         (id, name, owner, lifecycle)
+  L2 open opportunities                (the columns the rules use)
+  L3 last completed activity per open opportunity (one GROUP BY)
+  L4 latest engagement-v1 snapshot per company     (DISTINCT ON)
+  L5 effective signals                 (active and not expired at ``now``)
+  L6 activity facts per company        (one GROUP BY with FILTER clauses)
+  L7 amount thresholds per currency    (percentile_disc over ALL open
+                                        opportunities of the organization)
+The detail endpoints use the same loader with ``company_id``, so a company is
+always evaluated from identical facts whichever endpoint asks.
 """
 
 import uuid
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 from fastapi import status as http_status
-from sqlalchemy import func, or_, select
+from sqlalchemy import ColumnElement, and_, case, func, or_, select
+from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppError, NotFoundError
 from app.modules.activities.models import Activity
 from app.modules.companies.models import Company
-from app.modules.companies.service import get_company
 from app.modules.engagement.models import EngagementSnapshot
 from app.modules.engagement.scoring import MODEL_VERSION as ENGAGEMENT_MODEL
 from app.modules.engagement.service import compute as compute_engagement
@@ -57,63 +62,41 @@ from app.modules.signals.models import BuyingSignal, SignalStatus
 
 _COUNTED = ("call", "meeting", "email")  # notes never count (plan section E)
 _WINDOW = timedelta(days=rules.PARAMETERS["engagement_window_days"])
+_OPEN = OpportunityStatus.OPEN.value
 
 
 @dataclass(frozen=True, slots=True)
 class CompanyContext:
-    """Everything the rules need for one company, fetched with Q1-Q7."""
+    """Everything the rules need for one company."""
 
     company: rules.CompanyFacts
     snapshot: rules.SnapshotFacts | None
-    signals: tuple[rules.SignalFacts, ...]
-    opportunities: tuple[rules.OpportunityFacts, ...]
+    signals: tuple[rules.SignalFacts, ...]  # this company's effective signals only
+    opportunities: tuple[rules.OpportunityFacts, ...]  # its OPEN opportunities
     activity: rules.ActivityFacts
-    thresholds: dict[str, rules.CurrencyThresholds]
+    thresholds: dict[str, rules.CurrencyThresholds]  # the currencies of its opportunities
 
 
-# --- fact loading (set-based) ------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class OrganizationFacts:
+    """Result of the shared loader."""
+
+    contexts: dict[uuid.UUID, CompanyContext]  # one per company in scope, keyed by id
+    # Open opportunities without a company (organization-wide loads only), and
+    # the effective signals linked to each of them.
+    orphan_opportunities: tuple[rules.OpportunityFacts, ...] = ()
+    orphan_signals: dict[uuid.UUID, tuple[rules.SignalFacts, ...]] = field(default_factory=dict)
+    thresholds: dict[str, rules.CurrencyThresholds] = field(default_factory=dict)
 
 
-async def _latest_snapshot(
-    session: AsyncSession, organization_id: uuid.UUID, company_id: uuid.UUID
-) -> rules.SnapshotFacts | None:
-    row = (
-        await session.execute(
-            select(
-                EngagementSnapshot.id,
-                EngagementSnapshot.status,
-                EngagementSnapshot.score,
-                EngagementSnapshot.category,
-                EngagementSnapshot.coverage,
-                EngagementSnapshot.computed_at,
-                EngagementSnapshot.as_of,
-            )
-            .where(
-                EngagementSnapshot.organization_id == organization_id,
-                EngagementSnapshot.company_id == company_id,
-                EngagementSnapshot.model_version == ENGAGEMENT_MODEL,
-            )
-            .order_by(EngagementSnapshot.computed_at.desc(), EngagementSnapshot.id.desc())
-            .limit(1)
-        )
-    ).one_or_none()
-    if row is None:
-        return None
-    confidence = (row.coverage or {}).get("confidence")
-    return rules.SnapshotFacts(
-        id=row.id,
-        status=row.status,
-        score=row.score,
-        category=row.category,
-        confidence=confidence if isinstance(confidence, str) else None,
-        computed_at=row.computed_at,
-        as_of=row.as_of,
-    )
+# --- row conversion --------------------------------------------------------------------------
 
 
-def _inbound_time(evidence: dict[str, Any] | None) -> datetime | None:
-    raw = (evidence or {}).get("latest_at")
-    if not isinstance(raw, str):
+def _inbound_time(raw: str | None) -> datetime | None:
+    """Parse ``evidence.latest_at`` of an inbound_interest signal. ``raw`` is
+    only ever the JSON STRING value (see ``_INBOUND_LATEST_AT``); anything else
+    (missing key, number, other signal type) arrives as None."""
+    if raw is None:
         return None
     try:
         parsed = datetime.fromisoformat(raw)
@@ -122,90 +105,20 @@ def _inbound_time(evidence: dict[str, Any] | None) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
-async def _effective_signals(
-    session: AsyncSession,
-    organization_id: uuid.UUID,
-    now: datetime,
-    *,
-    company_id: uuid.UUID | None,
-    opportunity_id: uuid.UUID | None = None,
-) -> tuple[rules.SignalFacts, ...]:
-    scope = []
-    if company_id is not None:
-        scope.append(BuyingSignal.company_id == company_id)
-    if opportunity_id is not None:
-        scope.append(BuyingSignal.opportunity_id == opportunity_id)
-    rows = await session.execute(
-        select(
-            BuyingSignal.id,
-            BuyingSignal.company_id,
-            BuyingSignal.opportunity_id,
-            BuyingSignal.source,
-            BuyingSignal.signal_type,
-            BuyingSignal.severity,
-            BuyingSignal.confidence,
-            BuyingSignal.status,
-            BuyingSignal.observed_at,
-            BuyingSignal.expires_at,
-            BuyingSignal.last_observed_at,
-            BuyingSignal.evidence,
-        )
-        .where(
-            BuyingSignal.organization_id == organization_id,
-            or_(*scope),
-            BuyingSignal.status == SignalStatus.ACTIVE.value,
-            or_(BuyingSignal.expires_at.is_(None), BuyingSignal.expires_at > now),
-        )
-        .order_by(BuyingSignal.id)
-    )
-    return tuple(
-        rules.SignalFacts(
-            id=r.id,
-            company_id=r.company_id,
-            opportunity_id=r.opportunity_id,
-            source=r.source,
-            signal_type=r.signal_type,
-            severity=r.severity,
-            confidence=r.confidence,
-            status=r.status,
-            observed_at=r.observed_at,
-            expires_at=r.expires_at,
-            last_observed_at=r.last_observed_at,
-            latest_inbound_at=_inbound_time(r.evidence)
-            if r.signal_type == "inbound_interest"
-            else None,
-        )
-        for r in rows
-    )
-
-
-async def _activity_facts(
-    session: AsyncSession, organization_id: uuid.UUID, company_id: uuid.UUID, now: datetime
-) -> rules.ActivityFacts:
-    counted = Activity.activity_type.in_(_COUNTED)
-    done = Activity.occurred_at <= now
-    meeting = Activity.activity_type == "meeting"
-    row = (
-        await session.execute(
-            select(
-                func.max(Activity.occurred_at).filter(counted, done),
-                func.max(Activity.occurred_at).filter(
-                    Activity.activity_type.in_(("call", "email")),
-                    Activity.direction == "outbound",
-                    done,
-                ),
-                func.max(Activity.occurred_at).filter(meeting, done),
-                func.min(Activity.occurred_at).filter(meeting, Activity.occurred_at > now),
-                func.count().filter(counted, done, Activity.occurred_at > now - _WINDOW),
-            ).where(Activity.organization_id == organization_id, Activity.company_id == company_id)
-        )
-    ).one()
-    return rules.ActivityFacts(
-        last_completed_at=row[0],
-        last_outbound_at=row[1],
-        last_meeting_at=row[2],
-        next_meeting_at=row[3],
-        has_counted_activity_in_window=bool(row[4]),
+def _signal_facts(row: Any) -> rules.SignalFacts:
+    return rules.SignalFacts(
+        id=row.id,
+        company_id=row.company_id,
+        opportunity_id=row.opportunity_id,
+        source=row.source,
+        signal_type=row.signal_type,
+        severity=row.severity,
+        confidence=row.confidence,
+        status=row.status,
+        observed_at=row.observed_at,
+        expires_at=row.expires_at,
+        last_observed_at=row.last_observed_at,
+        latest_inbound_at=_inbound_time(row.inbound_latest_at),
     )
 
 
@@ -221,27 +134,6 @@ def _opportunity_columns() -> tuple[Any, ...]:
         Opportunity.expected_close_date,
         Opportunity.owner_user_id,
     )
-
-
-async def _last_activity_by_opportunity(
-    session: AsyncSession,
-    organization_id: uuid.UUID,
-    opportunity_ids: Sequence[uuid.UUID],
-    now: datetime,
-) -> dict[uuid.UUID, datetime]:
-    if not opportunity_ids:
-        return {}
-    rows = await session.execute(
-        select(Activity.opportunity_id, func.max(Activity.occurred_at))
-        .where(
-            Activity.organization_id == organization_id,
-            Activity.opportunity_id.in_(opportunity_ids),
-            Activity.activity_type.in_(_COUNTED),
-            Activity.occurred_at <= now,
-        )
-        .group_by(Activity.opportunity_id)
-    )
-    return {opportunity_id: last for opportunity_id, last in rows if opportunity_id is not None}
 
 
 def _opportunity_facts(
@@ -261,70 +153,300 @@ def _opportunity_facts(
     )
 
 
-async def currency_thresholds(
-    session: AsyncSession, organization_id: uuid.UUID, currencies: Sequence[str]
-) -> dict[str, rules.CurrencyThresholds]:
-    """Q7: p50 / p75 of the amounts of ALL open opportunities of the
-    organization, per currency (only the currencies asked for). The rules
-    apply the minimum-count requirement; percentile_disc returns an existing
-    amount, so the result is exact and deterministic."""
-    wanted = sorted({c for c in currencies if c})
-    if not wanted:
-        return {}
-    rows = await session.execute(
-        select(
-            Opportunity.currency,
-            func.count(),
-            func.percentile_disc(0.5).within_group(Opportunity.amount),
-            func.percentile_disc(0.75).within_group(Opportunity.amount),
-        )
-        .where(
-            Opportunity.organization_id == organization_id,
-            Opportunity.status == OpportunityStatus.OPEN.value,
-            Opportunity.amount.is_not(None),
-            Opportunity.currency.in_(wanted),
-        )
-        .group_by(Opportunity.currency)
+# --- set-based queries -----------------------------------------------------------------------
+
+
+# The rules read ONE evidence value: ``latest_at`` of inbound_interest signals.
+# Only that value is transferred (not the whole evidence document), and only
+# when it is a JSON string; ``->>`` would also turn a number into text, which
+# the previous Python parsing ignored, hence the jsonb_typeof guard. The
+# ``evidence_is_object`` CHECK guarantees ``evidence`` is an object, so a
+# missing key gives NULL exactly as ``dict.get`` gave None.
+_LATEST_AT = BuyingSignal.evidence["latest_at"]
+_INBOUND_LATEST_AT = case(
+    (
+        and_(
+            BuyingSignal.signal_type == "inbound_interest",
+            func.jsonb_typeof(_LATEST_AT) == "string",
+        ),
+        _LATEST_AT.astext,
+    ),
+    else_=None,
+).label("inbound_latest_at")
+
+_SIGNAL_COLUMNS = (
+    BuyingSignal.id,
+    BuyingSignal.company_id,
+    BuyingSignal.opportunity_id,
+    BuyingSignal.source,
+    BuyingSignal.signal_type,
+    BuyingSignal.severity,
+    BuyingSignal.confidence,
+    BuyingSignal.status,
+    BuyingSignal.observed_at,
+    BuyingSignal.expires_at,
+    BuyingSignal.last_observed_at,
+    _INBOUND_LATEST_AT,
+)
+
+
+async def _effective_signals(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    now: datetime,
+    *,
+    company_id: uuid.UUID | None = None,
+    opportunity_id: uuid.UUID | None = None,
+) -> tuple[rules.SignalFacts, ...]:
+    """Active and not expired at ``now``; optionally one company or one opportunity."""
+    query = select(*_SIGNAL_COLUMNS).where(
+        BuyingSignal.organization_id == organization_id,
+        BuyingSignal.status == SignalStatus.ACTIVE.value,
+        or_(BuyingSignal.expires_at.is_(None), BuyingSignal.expires_at > now),
     )
+    if company_id is not None:
+        query = query.where(BuyingSignal.company_id == company_id)
+    if opportunity_id is not None:
+        query = query.where(BuyingSignal.opportunity_id == opportunity_id)
+    rows = await session.execute(query.order_by(BuyingSignal.id))
+    return tuple(_signal_facts(r) for r in rows)
+
+
+def _open_opportunity_scope(
+    organization_id: uuid.UUID, company_id: uuid.UUID | None
+) -> list[ColumnElement[bool]]:
+    scope: list[ColumnElement[bool]] = [
+        Opportunity.organization_id == organization_id,
+        Opportunity.status == _OPEN,
+    ]
+    if company_id is not None:
+        scope.append(Opportunity.company_id == company_id)
+    return scope
+
+
+async def _last_activity_by_opportunity(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    now: datetime,
+    *,
+    company_id: uuid.UUID | None = None,
+    opportunity_ids: Sequence[uuid.UUID] | None = None,
+) -> dict[uuid.UUID, datetime]:
+    """Latest COMPLETED call / meeting / email per open opportunity (one query;
+    the opportunities are selected in SQL, not passed as a long id list)."""
+    if opportunity_ids is not None:
+        target: Any = Activity.opportunity_id.in_(opportunity_ids)
+    else:
+        target = Activity.opportunity_id.in_(
+            select(Opportunity.id).where(*_open_opportunity_scope(organization_id, company_id))
+        )
+    rows = await session.execute(
+        select(Activity.opportunity_id, func.max(Activity.occurred_at))
+        .where(
+            Activity.organization_id == organization_id,
+            target,
+            Activity.activity_type.in_(_COUNTED),
+            Activity.occurred_at <= now,
+        )
+        .group_by(Activity.opportunity_id)
+    )
+    return {opportunity_id: last for opportunity_id, last in rows if opportunity_id is not None}
+
+
+async def _latest_snapshots(
+    session: AsyncSession, organization_id: uuid.UUID, company_id: uuid.UUID | None
+) -> dict[uuid.UUID, rules.SnapshotFacts]:
+    """Latest engagement-v1 snapshot per company (DISTINCT ON)."""
+    query = select(
+        EngagementSnapshot.company_id,
+        EngagementSnapshot.id,
+        EngagementSnapshot.status,
+        EngagementSnapshot.score,
+        EngagementSnapshot.category,
+        EngagementSnapshot.coverage,
+        EngagementSnapshot.computed_at,
+        EngagementSnapshot.as_of,
+    ).where(
+        EngagementSnapshot.organization_id == organization_id,
+        EngagementSnapshot.model_version == ENGAGEMENT_MODEL,
+    )
+    if company_id is not None:
+        query = query.where(EngagementSnapshot.company_id == company_id)
+    rows = await session.execute(
+        query.ext(distinct_on(EngagementSnapshot.company_id)).order_by(
+            EngagementSnapshot.company_id,
+            EngagementSnapshot.computed_at.desc(),
+            EngagementSnapshot.id.desc(),
+        )
+    )
+    result: dict[uuid.UUID, rules.SnapshotFacts] = {}
+    for row in rows:
+        confidence = (row.coverage or {}).get("confidence")
+        result[row.company_id] = rules.SnapshotFacts(
+            id=row.id,
+            status=row.status,
+            score=row.score,
+            category=row.category,
+            confidence=confidence if isinstance(confidence, str) else None,
+            computed_at=row.computed_at,
+            as_of=row.as_of,
+        )
+    return result
+
+
+async def _activity_facts_by_company(
+    session: AsyncSession, organization_id: uuid.UUID, now: datetime, company_id: uuid.UUID | None
+) -> dict[uuid.UUID, rules.ActivityFacts]:
+    """One GROUP BY company_id with FILTER aggregates (calls, meetings, emails;
+    notes never count). Companies without activities get empty facts."""
+    counted = Activity.activity_type.in_(_COUNTED)
+    done = Activity.occurred_at <= now
+    meeting = Activity.activity_type == "meeting"
+    query = (
+        select(
+            Activity.company_id,
+            func.max(Activity.occurred_at).filter(counted, done),
+            func.max(Activity.occurred_at).filter(
+                Activity.activity_type.in_(("call", "email")),
+                Activity.direction == "outbound",
+                done,
+            ),
+            func.max(Activity.occurred_at).filter(meeting, done),
+            func.min(Activity.occurred_at).filter(meeting, Activity.occurred_at > now),
+            func.count().filter(counted, done, Activity.occurred_at > now - _WINDOW),
+        )
+        .where(Activity.organization_id == organization_id, Activity.company_id.is_not(None))
+        .group_by(Activity.company_id)
+    )
+    if company_id is not None:
+        query = query.where(Activity.company_id == company_id)
+    facts: dict[uuid.UUID, rules.ActivityFacts] = {}
+    for row in await session.execute(query):
+        if row[0] is None:  # excluded by the WHERE clause; keeps the type exact
+            continue
+        facts[row[0]] = rules.ActivityFacts(
+            last_completed_at=row[1],
+            last_outbound_at=row[2],
+            last_meeting_at=row[3],
+            next_meeting_at=row[4],
+            has_counted_activity_in_window=bool(row[5]),
+        )
+    return facts
+
+
+async def currency_thresholds(
+    session: AsyncSession, organization_id: uuid.UUID, currencies: Iterable[str] | None = None
+) -> dict[str, rules.CurrencyThresholds]:
+    """p50 / p75 of the amounts of ALL open opportunities of the organization,
+    per currency (``currencies`` narrows WHICH currencies, never which
+    opportunities count). Always one query. The rules apply the minimum-count
+    requirement; percentile_disc returns an existing amount (exact)."""
+    query = select(
+        Opportunity.currency,
+        func.count(),
+        func.percentile_disc(0.5).within_group(Opportunity.amount),
+        func.percentile_disc(0.75).within_group(Opportunity.amount),
+    ).where(
+        Opportunity.organization_id == organization_id,
+        Opportunity.status == _OPEN,
+        Opportunity.amount.is_not(None),
+        Opportunity.currency.is_not(None),
+    )
+    if currencies is not None:
+        query = query.where(Opportunity.currency.in_(sorted({c for c in currencies if c})))
+    rows = await session.execute(query.group_by(Opportunity.currency))
     return {
         currency: rules.CurrencyThresholds(currency, count, Decimal(p50), Decimal(p75))
         for currency, count, p50, p75 in rows
     }
 
 
-async def load_company_context(
-    session: AsyncSession, ctx: OrganizationContext, company_id: uuid.UUID, now: datetime
-) -> CompanyContext:
-    """Q1-Q7 for one company (Q1 raises 404 outside the organization)."""
-    org = ctx.organization_id
-    company: Company = await get_company(ctx, session, company_id)
-    opportunity_rows = (
+# --- the shared loader -------------------------------------------------------------------------
+
+
+async def load_intelligence_facts(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    now: datetime,
+    *,
+    company_id: uuid.UUID | None = None,
+) -> OrganizationFacts:
+    """L1-L7 for the whole organization, or for ONE company (``company_id``;
+    404 when it is not in the organization). Grouping happens in Python so
+    every company receives only its own signals, opportunities and activity."""
+    company_query = select(
+        Company.id, Company.name, Company.owner_user_id, Company.lifecycle_stage
+    ).where(Company.organization_id == organization_id)
+    if company_id is not None:
+        company_query = company_query.where(Company.id == company_id)
+    companies = (await session.execute(company_query.order_by(Company.id))).all()  # L1
+    if company_id is not None and not companies:
+        raise NotFoundError("Company not found.")
+
+    opportunity_rows = (  # L2
         await session.execute(
             select(*_opportunity_columns())
-            .where(
-                Opportunity.organization_id == org,
-                Opportunity.company_id == company_id,
-                Opportunity.status == OpportunityStatus.OPEN.value,
-            )
+            .where(*_open_opportunity_scope(organization_id, company_id))
             .order_by(Opportunity.id)
         )
     ).all()
-    last_activity = await _last_activity_by_opportunity(
-        session, org, [r.id for r in opportunity_rows], now
+    last_activity = await _last_activity_by_opportunity(  # L3
+        session, organization_id, now, company_id=company_id
     )
-    opportunities = tuple(_opportunity_facts(r, last_activity) for r in opportunity_rows)
-    return CompanyContext(
-        company=rules.CompanyFacts(
-            company.id, company.name, company.owner_user_id, company.lifecycle_stage
-        ),
-        snapshot=await _latest_snapshot(session, org, company_id),
-        signals=await _effective_signals(session, org, now, company_id=company_id),
-        opportunities=opportunities,
-        activity=await _activity_facts(session, org, company_id, now),
-        thresholds=await currency_thresholds(
-            session, org, [o.currency for o in opportunities if o.currency]
-        ),
+    snapshots = await _latest_snapshots(session, organization_id, company_id)  # L4
+    signals = await _effective_signals(  # L5
+        session, organization_id, now, company_id=company_id
     )
+    activity = await _activity_facts_by_company(session, organization_id, now, company_id)  # L6
+    opportunities = [_opportunity_facts(r, last_activity) for r in opportunity_rows]
+    thresholds = await currency_thresholds(  # L7
+        session,
+        organization_id,
+        None if company_id is None else [o.currency for o in opportunities if o.currency],
+    )
+
+    opportunities_by_company: dict[uuid.UUID | None, list[rules.OpportunityFacts]] = defaultdict(
+        list
+    )
+    for opportunity in opportunities:
+        opportunities_by_company[opportunity.company_id].append(opportunity)
+    signals_by_company: dict[uuid.UUID, list[rules.SignalFacts]] = defaultdict(list)
+    for signal in signals:
+        signals_by_company[signal.company_id].append(signal)
+
+    contexts: dict[uuid.UUID, CompanyContext] = {}
+    for row in companies:
+        own = tuple(opportunities_by_company.get(row.id, ()))
+        currencies = {o.currency for o in own if o.currency}
+        contexts[row.id] = CompanyContext(
+            company=rules.CompanyFacts(row.id, row.name, row.owner_user_id, row.lifecycle_stage),
+            snapshot=snapshots.get(row.id),
+            signals=tuple(signals_by_company.get(row.id, ())),
+            opportunities=own,
+            activity=activity.get(row.id, rules.ActivityFacts()),
+            thresholds={c: t for c, t in thresholds.items() if c in currencies},
+        )
+
+    orphans = tuple(opportunities_by_company.get(None, ()))
+    orphan_ids = {o.id for o in orphans}
+    orphan_signals: dict[uuid.UUID, list[rules.SignalFacts]] = defaultdict(list)
+    for signal in signals:
+        if signal.opportunity_id in orphan_ids:
+            orphan_signals[signal.opportunity_id].append(signal)
+    return OrganizationFacts(
+        contexts=contexts,
+        orphan_opportunities=orphans,
+        orphan_signals={k: tuple(v) for k, v in orphan_signals.items()},
+        thresholds=thresholds,
+    )
+
+
+async def load_company_context(
+    session: AsyncSession, ctx: OrganizationContext, company_id: uuid.UUID, now: datetime
+) -> CompanyContext:
+    """The shared loader narrowed to one company (404 outside the organization)."""
+    facts = await load_intelligence_facts(session, ctx.organization_id, now, company_id=company_id)
+    return facts.contexts[company_id]
 
 
 # --- evaluation (pure rules) ---------------------------------------------------------------------
@@ -334,20 +456,26 @@ def evaluate_company_context(
     context: CompanyContext, now: datetime
 ) -> tuple[rules.CompanyPriority, list[rules.OpportunityPriority]]:
     """The company and its open opportunities, all with the same inputs and
-    the same ``now``; every opportunity inherits the company's engagement."""
+    the same ``now``; every opportunity inherits the company's engagement and
+    receives only the signals linked to it (no company-wide signal list per
+    opportunity)."""
     engagement = rules.evaluate_engagement(
         context.snapshot,
         rules.effective_signals(context.signals, now),
         context.activity,
         now,
     )
+    linked: dict[uuid.UUID, list[rules.SignalFacts]] = defaultdict(list)
+    for signal in context.signals:
+        if signal.opportunity_id is not None:
+            linked[signal.opportunity_id].append(signal)
     opportunities = [
         result
         for opportunity in context.opportunities
         if (
             result := rules.evaluate_opportunity(
                 opportunity,
-                signals=context.signals,
+                signals=linked.get(opportunity.id, ()),
                 company_activity=context.activity,
                 engagement=engagement,
                 thresholds=context.thresholds,
@@ -398,7 +526,7 @@ async def opportunity_priority(
     same engagement), so the two endpoints always agree. Without a company:
     evaluated alone (engagement unknown, no company activity)."""
     opportunity = await get_opportunity(session, ctx, opportunity_id)  # 404 across orgs
-    if opportunity.status != OpportunityStatus.OPEN.value:
+    if opportunity.status != _OPEN:
         raise _not_open()
     org = ctx.organization_id
     if opportunity.company_id is not None:
@@ -415,13 +543,13 @@ async def opportunity_priority(
             )
         )
     ).one()
-    last_activity = await _last_activity_by_opportunity(session, org, [opportunity_id], now)
+    last_activity = await _last_activity_by_opportunity(
+        session, org, now, opportunity_ids=[opportunity_id]
+    )
     facts = _opportunity_facts(row, last_activity)
     result = rules.evaluate_opportunity(
         facts,
-        signals=await _effective_signals(
-            session, org, now, company_id=None, opportunity_id=opportunity_id
-        ),
+        signals=await _effective_signals(session, org, now, opportunity_id=opportunity_id),
         company_activity=None,
         engagement=None,
         thresholds=await currency_thresholds(session, org, [facts.currency or ""]),
