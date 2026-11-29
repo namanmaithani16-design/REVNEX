@@ -1,10 +1,11 @@
-import { Building2, History, Sparkles, Target, UserRound, Users } from 'lucide-react'
+import { Banknote, Building2, History, Sparkles, Target, UserRound, Users } from 'lucide-react'
 import { useCallback } from 'react'
 import { Link } from 'react-router'
 
 import { IntegrationStatusPanel } from '../components/IntegrationStatusPanel'
 import { PageHeader } from '../components/PageHeader'
 import { SystemStatusPanel } from '../components/SystemStatusPanel'
+import { RevenuePanel } from '../components/revenue/RevenuePanel'
 import { ErrorState } from '../components/crm/ListStates'
 import { EmptyState } from '../components/ui/EmptyState'
 import { Panel } from '../components/ui/Panel'
@@ -112,6 +113,12 @@ export function OverviewPage() {
         </Panel>
 
         <SystemStatusPanel systemStatus={systemStatus} isRefreshing={isRefreshing} onRefresh={refresh} />
+
+        {can('opportunities:read') && (
+          <Panel title="Revenue" icon={Banknote} className="lg:col-span-3">
+            <RevenuePanel showTopCompanies />
+          </Panel>
+        )}
 
         <Panel title="Recent Activity" icon={History} className="lg:col-span-2">
           {activeOrganization && can('audit:read') ? (

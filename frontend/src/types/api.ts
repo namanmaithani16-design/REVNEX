@@ -475,3 +475,74 @@ export interface Engagement {
   parameters: Record<string, unknown>
   change: EngagementChange | null
 }
+
+// --- Revenue intelligence (Sprint 4D-1) ---------------------------------------------------
+// Amounts are decimal strings (exact) and always belong to ONE currency.
+
+export interface RevenueStatusTotals {
+  count: number
+  amount: string
+  without_amount: number
+}
+
+export interface RevenueClosedTotals extends RevenueStatusTotals {
+  /** No actual close date: in all-time figures only (excluded when a period is set). */
+  without_close_date: number
+}
+
+export interface WeightedPipeline {
+  amount: string
+  included_count: number
+  excluded_missing_probability: number
+  excluded_missing_amount: number
+}
+
+export interface CurrencyRevenue {
+  currency: string
+  open: RevenueStatusTotals
+  weighted_open: WeightedPipeline
+  won: RevenueClosedTotals
+  lost: RevenueClosedTotals
+}
+
+export interface UnknownCurrencyStatus {
+  count: number
+  with_amount: number
+}
+
+export interface UnknownCurrencyClosed extends UnknownCurrencyStatus {
+  without_close_date: number
+}
+
+export interface RevenuePeriod {
+  closed_from: string | null
+  closed_to: string | null
+}
+
+export interface RevenueSummary {
+  currencies: CurrencyRevenue[]
+  /** Counts only: amounts without a currency are never summed. */
+  unknown_currency: { open: UnknownCurrencyStatus; won: UnknownCurrencyClosed; lost: UnknownCurrencyClosed }
+  period: RevenuePeriod
+  company_id: string | null
+  totals_note: string
+}
+
+export interface CompanyRevenueRow {
+  company_id: string
+  company_name: string
+  count: number
+  amount: string
+  without_amount: number
+}
+
+export interface RevenueByCompany {
+  currency: string
+  status: 'open' | 'won' | 'lost'
+  period: RevenuePeriod
+  items: CompanyRevenueRow[]
+  total: number
+  page: number
+  page_size: number
+  without_company: { count: number; amount: string }
+}

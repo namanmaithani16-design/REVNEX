@@ -80,6 +80,7 @@ Every future business module follows the same internal shape:
 | `companies`, `contacts`, `leads`, `dashboard` | Accounts, people, leads and conversion; live dashboard counts | 2 ✅ |
 | `opportunities` | Deals with status (open/won/lost), amount + currency, probability, close dates; manual (4A-1) and imported from HubSpot/Salesforce through the integrations ingestion (4A-2) | 4 (4A-1 ✅, 4A-2 ✅) |
 | `activities` | Customer interactions (calls, meetings, emails, notes) with one optional company / contact / lead / opportunity link each; one paginated timeline API for every view; separate from the audit log | 4 (4B ✅) |
+| `revenue` | Revenue intelligence: per-currency open pipeline, weighted pipeline, won and lost, by stage and by company; read-only aggregates over opportunities, never a cross-currency total ([revenue.md](revenue.md)) | 4 (4D-1) |
 | `engagement` | Company engagement score engagement-v1: deterministic and explainable (Volume, Recency, Consistency, Breadth), computed fresh for display, append-only snapshots on change and by the worker's daily refresh ([engagement.md](engagement.md)) | 4 (4C) |
 | `pipeline` | Pipeline board (Kanban), stage management | later |
 | `integrations`, `ingestion` | HubSpot, Salesforce, Gmail, billing, support connectors and data pipelines | 5 |

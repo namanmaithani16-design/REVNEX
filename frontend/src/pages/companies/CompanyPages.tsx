@@ -8,6 +8,7 @@ import { Badge } from '../../components/ui/Badge'
 import { Button, ButtonLink } from '../../components/ui/Button'
 import { ActivityTimeline } from '../../components/activities/ActivityTimeline'
 import { EngagementPanel } from '../../components/engagement/EngagementPanel'
+import { RevenuePanel } from '../../components/revenue/RevenuePanel'
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog'
 import { Panel } from '../../components/ui/Panel'
 import { LoadingBlock } from '../../components/ui/Spinner'
@@ -261,6 +262,13 @@ export function CompanyDetailPage() {
           <EngagementPanel companyId={company.id} refreshKey={activityVersion} />
         </Panel>
       </div>
+      {can('opportunities:read') && (
+        <div className="mt-6">
+          <Panel title="Revenue">
+            <RevenuePanel companyId={company.id} />
+          </Panel>
+        </div>
+      )}
       <ConfirmDialog
         open={confirming}
         title={`Delete ${company.name}?`}

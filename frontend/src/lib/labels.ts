@@ -113,6 +113,24 @@ export function formatMoney(amount: string | null, currency: string): string {
   }
 }
 
+/**
+ * Exact money from an API decimal string (e.g. "48000.50", "USD"): Intl formats
+ * the STRING, so large amounts never pass through a float. Always two decimals.
+ */
+export function formatExactMoney(amount: string, currency: string): string {
+  if (!/^-?\d+(\.\d+)?$/.test(amount)) return `${amount} ${currency}`
+  try {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(amount as `${number}`)
+  } catch {
+    return `${amount} ${currency}`
+  }
+}
+
 const BROWSERS: readonly (readonly [RegExp, string])[] = [
   [/Edg\//, 'Edge'],
   [/OPR\//, 'Opera'],

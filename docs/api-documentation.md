@@ -315,6 +315,18 @@ Example (`scored`, shortened):
 
 Example (`insufficient_data`): `"score": null, "category": null, "factors": []`, `"reason": "0 counted interactions in the last 90 days (at least 2 needed); 3 notes and 1 scheduled activity not counted."`
 
+## 5d. Revenue intelligence (Sprint 4D-1)
+
+Read-only, per currency, permission `opportunities:read`. Full rules and examples: [revenue.md](revenue.md).
+
+| Method & path | Purpose |
+|---|---|
+| `GET /revenue/summary?closed_from=&closed_to=&company_id=` | Per currency: `open` (count, `amount`, `without_amount`), `weighted_open` (amount × probability only where both are known, with `included_count` / `excluded_missing_probability` / `excluded_missing_amount`), `won` and `lost` (filtered by `actual_close_date`; `without_close_date` counts rows in all-time figures only); `unknown_currency` (counts only, never summed) |
+| `GET /revenue/by-stage?currency=&company_id=` | Open pipeline by (pipeline, stage label, currency); unknown currency → `amount: null` |
+| `GET /revenue/by-company?currency=USD&status=open&page=&page_size=` | Companies ranked by amount in one currency and status, plus `without_company` |
+
+Amounts are decimal strings. Different currencies are never added together and no exchange rate is applied. Errors: `422 invalid_period` (`closed_from` after `closed_to`), `422` for a malformed currency, `404` for another organization's `company_id`.
+
 ## 5a. Integrations (Sprint 3)
 
 All under `/api/v1/integrations`, organization-scoped (`X-Organization-ID`). **No response ever contains an OAuth token.** Full design: [integrations.md](integrations.md).
