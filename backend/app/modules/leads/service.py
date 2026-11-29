@@ -29,6 +29,7 @@ from app.modules.leads.schemas import LeadConvertRequest, LeadCreate, LeadSort, 
 from app.modules.organizations.dependencies import OrganizationContext
 from app.modules.organizations.permissions import Permission
 from app.modules.organizations.service import check_record_owner, is_active_member
+from app.modules.signals.detection import detect_company_signals
 from app.schemas.common import PageParams, like_pattern
 
 RESOURCE = "lead"
@@ -270,6 +271,9 @@ async def convert_lead(
     if carried and lead.company_id is not None:
         # Those activities now count for the company's engagement.
         await refresh_companies(session, ctx.organization_id, [lead.company_id])
+        await detect_company_signals(
+            session, ctx.organization_id, [lead.company_id], actor_user_id=ctx.user_id
+        )
     record_event(
         session,
         AuditEventType.LEAD_CONVERTED,

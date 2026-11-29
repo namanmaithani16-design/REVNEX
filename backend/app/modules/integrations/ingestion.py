@@ -38,7 +38,7 @@ import re
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any
@@ -59,10 +59,12 @@ from app.modules.integrations.models import (
     InternalRecordType,
     SyncObjectType,
 )
-from app.modules.integrations.providers.base import ExternalRecord
+from app.modules.integrations.providers.base import ExternalRecord, parse_timestamp
 from app.modules.leads.models import Lead, LeadSource, LeadStatus
 from app.modules.leads.schemas import LeadCreate
 from app.modules.opportunities.models import Opportunity, OpportunityStatus
+from app.modules.signals.detection import detect_opportunity_signals, opportunity_state
+from app.modules.signals.rules import ChangeRef
 from app.schemas.common import normalize_domain
 
 MAX_SAMPLE_IDS = 10
@@ -201,6 +203,7 @@ _OPPORTUNITY_GROUPS: tuple[tuple[str, ...], ...] = (
 )
 _CURRENCY = re.compile(r"^[A-Z]{3}$")
 _MAX_AMOUNT = Decimal("1e16")  # NUMERIC(18, 2)
+_CLOCK_SKEW = timedelta(minutes=5)  # tolerated for CRM creation times
 _TEXT_LIMITS = {"name": 200, "stage": 100, "pipeline": 100}
 
 
@@ -500,6 +503,9 @@ class IngestionEngine:
         incoming = await self._opportunity_incoming(record)
         if incoming is None:
             return Outcome.FAILED
+        # The CRM's own creation time (Sprint 4D-3): kept OUT of the merge
+        # groups and synced_values; filled once, never REVNEX's import time.
+        created = self._external_created_at(record)
         mapping = await self._mapping(SyncObjectType.DEAL, record.external_id)
 
         if mapping is None:
@@ -519,6 +525,7 @@ class IngestionEngine:
                 source=self.connection.provider,
                 integration_connection_id=self.connection.id,
                 created_by_user_id=self.actor_user_id,
+                external_created_at=created,
             )
             self.session.add(opportunity)
             await self.session.flush()
@@ -531,16 +538,31 @@ class IngestionEngine:
                 {key: _json_value(value) for key, value in incoming.items()},
             )
             await self.session.flush()
+            # Buying signals (Sprint 4D-3), inside this record's SAVEPOINT.
+            # A first import has no "before": only new_opportunity can fire,
+            # and only from the CRM's own creation time.
+            await detect_opportunity_signals(
+                self.session,
+                opportunity,
+                before=None,
+                change=None,
+                actor_user_id=self.actor_user_id,
+            )
             return Outcome.CREATED
 
         if mapping.internal_record_type != InternalRecordType.OPPORTUNITY.value:
             self.stats.note("mapping_type_mismatch", record.external_id)
             return Outcome.FAILED
+        # Row lock (Sprint 4D-3, D13): a CRM merge and a manual edit of the
+        # same opportunity are serialized, so neither change is lost and
+        # change_revision counts every applied change exactly once.
         target: Opportunity | None = await self.session.scalar(
-            select(Opportunity).where(
+            select(Opportunity)
+            .where(
                 Opportunity.organization_id == self.organization_id,
                 Opportunity.id == mapping.internal_record_id,
             )
+            .with_for_update()
         )
         if target is None:
             # Deleted in REVNEX: respect that, do not re-create it.
@@ -561,12 +583,54 @@ class IngestionEngine:
             # Out of order: an older version than the one already applied.
             self.stats.note("stale_update", record.external_id)
             return Outcome.UNCHANGED
+        before = opportunity_state(target)
         outcome = self._merge_groups(target, mapping, incoming)
+        if outcome is Outcome.UPDATED:
+            target.change_revision += 1
+        if created is not None:
+            if target.external_created_at is None:
+                # A later sync supplies the CRM creation time (fill once).
+                target.external_created_at = created
+                outcome = Outcome.UPDATED
+            elif target.external_created_at != created:
+                self.stats.note("created_at_conflict_ignored", record.external_id)
         if record.updated_at is not None:
             mapping.external_updated_at = record.updated_at
         mapping.last_synced_at = datetime.now(UTC)
         await self.session.flush()
+        if outcome is Outcome.UPDATED:
+            # Buying signals (Sprint 4D-3), inside this record's SAVEPOINT. The
+            # change is identified by the CRM record version (HubSpot
+            # hs_lastmodifieddate / Salesforce SystemModstamp): a replay gives
+            # the same key; without a version the transition is skipped.
+            skipped = await detect_opportunity_signals(
+                self.session,
+                target,
+                before=before,
+                change=ChangeRef(
+                    via=self.connection.provider,
+                    at=record.updated_at,
+                    connection_id=self.connection.id,
+                    external_id=record.external_id,
+                    version=record.updated_at,
+                ),
+                actor_user_id=self.actor_user_id,
+            )
+            for reason in skipped:
+                self.stats.note(f"signal_skipped:{reason.value}", record.external_id)
         return outcome
+
+    def _external_created_at(self, record: ExternalRecord) -> datetime | None:
+        """The CRM creation time, or None (absent, empty, unparseable or in
+        the future - the latter two are counted, with the record id only)."""
+        raw = record.fields.get("created_at")
+        if raw is None or raw == "":
+            return None
+        parsed = parse_timestamp(raw)
+        if parsed is None or parsed > datetime.now(UTC) + _CLOCK_SKEW:
+            self.stats.note("dropped_invalid:created_at", record.external_id)
+            return None
+        return parsed
 
     def _merge_groups(
         self, target: Opportunity, mapping: ExternalRecordMapping, incoming: dict[str, Any]

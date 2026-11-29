@@ -29,12 +29,14 @@ from app.modules.opportunities.models import Opportunity
 from app.modules.organizations.dependencies import OrganizationContext
 from app.modules.organizations.permissions import Permission
 from app.modules.signals.models import (
+    PATTERN_TYPES,
     BuyingSignal,
     BuyingSignalEvent,
     SignalEventType,
     SignalSource,
     SignalStatus,
 )
+from app.modules.signals.rules import reactivation_expiry
 from app.modules.signals.schemas import (
     DEFAULT_EXPIRY,
     SignalAction,
@@ -150,6 +152,7 @@ _READ_COLUMNS = (
     "evidence_url",
     "observed_at",
     "expires_at",
+    "last_observed_at",
     "status_changed_at",
     "status_changed_by_user_id",
     "status_reason",
@@ -345,11 +348,42 @@ async def change_status(
             details={"current_status": current, "action": action},
         ).with_status(http_status.HTTP_409_CONFLICT)
 
+    if (
+        action == "reactivate"
+        and signal.source == SignalSource.DERIVED.value
+        and signal.signal_type in PATTERN_TYPES
+    ):
+        # At most one active pattern signal per company and rule (Sprint 4D-3).
+        other = await session.scalar(
+            select(BuyingSignal.id).where(
+                BuyingSignal.organization_id == ctx.organization_id,
+                BuyingSignal.company_id == signal.company_id,
+                BuyingSignal.source == SignalSource.DERIVED.value,
+                BuyingSignal.signal_type == signal.signal_type,
+                BuyingSignal.status == SignalStatus.ACTIVE.value,
+                BuyingSignal.id != signal.id,
+            )
+        )
+        if other is not None:
+            raise AppError(
+                "A newer automatic signal of this kind is already active for this company.",
+                code="active_signal_exists",
+                details={"active_signal_id": str(other)},
+            ).with_status(http_status.HTTP_409_CONFLICT)
+
     details: dict[str, Any] = {}
     if current == "expired":
         details["was_expired"] = True
     if isinstance(data, SignalReactivate):
-        new_expiry = data.expires_at or now + DEFAULT_EXPIRY
+        if signal.source == SignalSource.DERIVED.value:
+            # Automatic signals follow their rule's expiry (review F3).
+            if data.expires_at is not None:
+                raise _invalid(
+                    "Automatic signals follow their rule's expiry; expires_at cannot be set."
+                )
+            new_expiry = reactivation_expiry(signal.signal_type, now)
+        else:
+            new_expiry = data.expires_at or now + DEFAULT_EXPIRY
         if new_expiry <= signal.observed_at:
             raise _invalid("expires_at must be after observed_at.")
         details["expires_at"] = {

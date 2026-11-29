@@ -94,7 +94,8 @@ async def _derived(database: Database, organization_id: str, company_id: str) ->
         database,
         "INSERT INTO buying_signals (id, organization_id, company_id, source, signal_type, "
         "model_version, severity, confidence, reason, evidence, observed_at, expires_at) "
-        "VALUES (:id, :org, :company, 'derived', 'other', 'signals-v1', 'medium', 'medium', "
+        "VALUES (:id, :org, :company, 'derived', 'meeting_momentum', 'signals-v1', 'medium', "
+        "'medium', "
         "'2 meetings in 14 days', '{\"meetings\": 2}', now(), now() + interval '14 days')",
         id=signal_id,
         org=organization_id,
@@ -120,6 +121,7 @@ async def test_create_with_defaults_records_event_and_label_only_audit(
         evidence_url="https://acme.com/news?ref=secret-token",
     )
     assert created["source"] == "manual" and created["model_version"] is None
+    assert created["last_observed_at"] is None
     assert created["evidence"] == {} and created["status"] == "active"
     assert created["effective_status"] == "active" and created["is_expired"] is False
     assert (created["severity"], created["confidence"]) == ("medium", "medium")
@@ -393,7 +395,6 @@ async def test_runtime_role_can_only_update_lifecycle_columns(
         ("reason", "'rewritten'"),
         ("signal_type", "'other'"),
         ("source", "'derived'"),
-        ("evidence", "'{}'::jsonb"),
         ("evidence_url", "NULL"),
         ("observed_at", "now()"),
         ("company_id", "company_id"),
@@ -412,6 +413,19 @@ async def test_runtime_role_can_only_update_lifecycle_columns(
             await set_current_organization(session, org)
             with pytest.raises(DBAPIError, match="permission denied"):
                 await session.execute(text(statement))
+    # Sprint 4D-3 grants UPDATE (evidence, last_observed_at) to refresh DERIVED
+    # signals; a manual signal still cannot get either (database CHECKs).
+    for column, value, constraint in (
+        ("evidence", "'{\"x\": 1}'::jsonb", "manual_has_no_derived_data"),
+        ("last_observed_at", "now()", "manual_has_no_last_observed"),
+    ):
+        async with app_database.session_factory() as session:
+            await set_current_organization(session, org)
+            with pytest.raises(DBAPIError, match=constraint):
+                await session.execute(
+                    text(f"UPDATE buying_signals SET {column} = {value} WHERE id = :id"),
+                    {"id": sid},
+                )
 
     # The ORM's own UPDATE (changed columns + updated_at via onupdate) works...
     async with app_database.session_factory() as session:
@@ -442,13 +456,14 @@ async def test_manual_and_derived_rows_are_checked_by_the_database(
     insert = (
         "INSERT INTO buying_signals (organization_id, company_id, source, signal_type, "
         "model_version, severity, confidence, reason, evidence, dedup_key, created_by_user_id, "
-        "observed_at) VALUES (:org, :company, :source, 'other', :model, 'low', 'low', 'r', "
+        "observed_at) VALUES (:org, :company, :source, :type, :model, 'low', 'low', 'r', "
         "CAST(:evidence AS jsonb), :dedup, :creator, now())"
     )
     base = {
         "org": ada.organization_id,
         "company": company,
         "source": "manual",
+        "type": "other",
         "model": None,
         "evidence": "{}",
         "dedup": None,
@@ -459,13 +474,23 @@ async def test_manual_and_derived_rows_are_checked_by_the_database(
         ({"dedup": "k"}, "manual_has_no_derived_data"),
         ({"evidence": '{"x": 1}'}, "manual_has_no_derived_data"),
         ({"evidence": "[]"}, "evidence_is_object"),
-        ({"source": "derived"}, "derived_has_model"),
-        ({"source": "derived", "model": "v1", "creator": ada.user_id}, "derived_has_model"),
+        ({"source": "derived", "type": "new_opportunity"}, "derived_has_model"),
+        (
+            {"source": "derived", "type": "new_opportunity", "model": "v1", "creator": ada.user_id},
+            "derived_has_model",
+        ),
+        # Sprint 4D-3: the type must match the source.
+        ({"type": "inbound_interest"}, "signal_type_matches_source"),
+        ({"source": "derived", "model": "v1", "dedup": "k"}, "signal_type_matches_source"),
     ):
         with pytest.raises(DBAPIError, match=constraint):
             await _owner_sql(database, insert, **{**base, **bad})
     await _owner_sql(database, insert, **base)  # a valid manual row
-    await _owner_sql(database, insert, **{**base, "source": "derived", "model": "v1", "dedup": "k"})
+    await _owner_sql(
+        database,
+        insert,
+        **{**base, "source": "derived", "type": "new_opportunity", "model": "v1", "dedup": "k"},
+    )
 
 
 # --- opportunity deletion: one transaction ------------------------------------------------------
@@ -491,7 +516,8 @@ async def test_deleting_an_opportunity_unlinks_its_signals_atomically(
     assert event.event_type == "opportunity_unlinked" and str(event.actor_user_id) == ada.user_id
     assert event.details == {"opportunity_id": opp}
     (deleted,) = await _audit(database, ada.organization_id, "opportunity.deleted")
-    assert deleted.event_metadata["signals_unlinked"] == 1
+    # The manual signal AND (Sprint 4D-3) the derived new_opportunity signal.
+    assert deleted.event_metadata["signals_unlinked"] == 2
 
 
 async def test_a_failure_during_opportunity_deletion_rolls_everything_back(
@@ -578,3 +604,25 @@ async def test_other_organizations_see_nothing(register: Callable[..., Any]) -> 
     assert (await bob.get(SIGNALS, params={"company_id": company})).json()["total"] == 0
     for url in (SIGNALS, f"{SIGNALS}/{sid}", f"/api/v1/companies/{company}/signals"):
         assert (await ada.client.get(url)).status_code == 401, url
+
+
+async def test_signal_type_filter_accepts_manual_types_and_rule_names(
+    register: Callable[..., Any], database: Database
+) -> None:
+    ada: Actor = await register("ada")
+    assert ada.organization_id
+    company = await _company(ada)
+    manual = await _signal(ada, company)  # budget_confirmed
+    derived = await _derived(database, ada.organization_id, company)  # meeting_momentum
+
+    async def ids(**params: Any) -> set[str]:
+        response = await ada.get(SIGNALS, params={"status": "all", **params})
+        assert response.status_code == 200, response.text
+        return {item["id"] for item in response.json()["items"]}
+
+    assert await ids(signal_type="budget_confirmed") == {manual["id"]}
+    assert await ids(signal_type="meeting_momentum") == {derived}
+    assert await ids(signal_type="opportunity_value_increased") == set()
+    for bad in ("bogus", "meeting_momentum OR 1=1", "Budget_Confirmed", ""):
+        response = await ada.get(SIGNALS, params={"signal_type": bad})
+        assert response.status_code == 422, bad

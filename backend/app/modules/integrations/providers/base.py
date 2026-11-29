@@ -107,7 +107,8 @@ class ExternalRecord:
     ``None`` means "the CRM value is empty" (cleared). Values are passed raw
     (strings, Decimals, booleans) and parsed by the ingestion engine. Keys:
     ``name, amount, currency, stage, pipeline, close_date, probability,
-    is_won, is_lost, is_closed, company_external_id, contact_external_id``.
+    is_won, is_lost, is_closed, company_external_id, contact_external_id,
+    created_at`` (the CRM's own creation time; Sprint 4D-3).
     """
 
     object_type: SyncObjectType

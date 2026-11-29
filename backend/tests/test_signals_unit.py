@@ -12,7 +12,13 @@ from pydantic import ValidationError
 from app.modules.audit.models import AuditEvent
 from app.modules.audit.service import AuditEventType
 from app.modules.signals import service
-from app.modules.signals.models import LIFECYCLE_COLUMNS, BuyingSignal
+from app.modules.signals.models import (
+    LIFECYCLE_COLUMNS,
+    MANUAL_TYPES,
+    REFRESH_COLUMNS,
+    BuyingSignal,
+)
+from app.modules.signals.rules import Rule
 from app.modules.signals.schemas import SignalAction, SignalCreate, SignalReactivate
 
 NOW = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
@@ -61,6 +67,28 @@ def test_lifecycle_columns_match_the_migration_grant() -> None:
     spec.loader.exec_module(migration)
     assert tuple(LIFECYCLE_COLUMNS) == tuple(migration.LIFECYCLE_COLUMNS)
     assert set(LIFECYCLE_COLUMNS) < {c.name for c in BuyingSignal.__table__.columns}
+
+
+def test_refresh_columns_match_the_0012_grant() -> None:
+    import importlib.util
+
+    path = (
+        Path(__file__).parents[1]
+        / "alembic"
+        / "versions"
+        / "20261129_0012_deterministic_signals.py"
+    )
+    spec = importlib.util.spec_from_file_location("migration_0012", path)
+    assert spec is not None and spec.loader is not None
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    assert (
+        tuple(REFRESH_COLUMNS)
+        == tuple(migration.REFRESH_COLUMNS)
+        == ("evidence", "last_observed_at")
+    )
+    assert tuple(migration.DERIVED_TYPES) == tuple(r.value for r in Rule)
+    assert tuple(migration.MANUAL_TYPES) == MANUAL_TYPES
 
 
 # --- request validation ------------------------------------------------------------------

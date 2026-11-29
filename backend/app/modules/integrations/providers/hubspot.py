@@ -109,6 +109,10 @@ _OBJECTS: dict[SyncObjectType, tuple[str, str, list[str]]] = {
             "hs_is_closed_lost",
             "hs_is_closed",
             "hs_lastmodifieddate",
+            # Creation time in HubSpot (Sprint 4D-3, buying signals). A default
+            # HubSpot property; if an account does not return it the deal
+            # simply never counts as "new" (never REVNEX's import time).
+            "createdate",
         ],
     ),
 }
@@ -127,6 +131,7 @@ _DEAL_PROPERTIES = {
     "hs_is_closed_won": "is_won",
     "hs_is_closed_lost": "is_lost",
     "hs_is_closed": "is_closed",
+    "createdate": "created_at",
 }
 
 

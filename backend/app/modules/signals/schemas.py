@@ -114,6 +114,8 @@ class SignalRead(ReadModel):
     evidence_url: str | None
     observed_at: datetime
     expires_at: datetime | None
+    # Derived pattern signals: latest qualifying fact (Sprint 4D-3); null for manual.
+    last_observed_at: datetime | None
     status_changed_at: datetime | None
     status_changed_by_user_id: uuid.UUID | None
     status_reason: str | None

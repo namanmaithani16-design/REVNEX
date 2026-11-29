@@ -29,6 +29,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -42,7 +43,8 @@ class SignalSource(StrEnum):
 
 
 class SignalType(StrEnum):
-    """Manual signal types (4D-3 adds its rule names)."""
+    """Manual signal types. Derived signals use the rule names in
+    ``app.modules.signals.rules.Rule`` (Sprint 4D-3)."""
 
     BUDGET_CONFIRMED = "budget_confirmed"
     CHAMPION_IDENTIFIED = "champion_identified"
@@ -74,6 +76,18 @@ class SignalEventType(StrEnum):
     RESOLVED = "resolved"
     REACTIVATED = "reactivated"
     OPPORTUNITY_UNLINKED = "opportunity_unlinked"
+    # Sprint 4D-3 (automatic, no audit event):
+    DETECTED = "detected"
+    REFRESHED = "refreshed"
+    AUTO_RESOLVED = "auto_resolved"
+
+
+class AutoResolveReason(StrEnum):
+    EVIDENCE_REMOVED = "evidence_removed"  # an edit/delete removed what the pattern needs
+    NO_LONGER_RISING = "no_longer_rising"  # engagement no longer higher than 30 days ago
+    SUPERSEDED_AFTER_EXPIRY = "superseded_after_expiry"  # a new episode replaces it
+    SUPERSEDED = "superseded"  # facts changed (e.g. Medium -> High): a new signal replaces it
+    OPPORTUNITY_CLOSED = "opportunity_closed"  # the deal was won or lost
 
 
 # The only columns the application may change after a signal is created
@@ -87,6 +101,24 @@ LIFECYCLE_COLUMNS = (
     "opportunity_id",
     "updated_at",
 )
+# Sprint 4D-3: refreshing a DERIVED pattern signal. Manual rows cannot use
+# them (CHECKs: manual evidence must stay '{}', last_observed_at NULL).
+REFRESH_COLUMNS = ("evidence", "last_observed_at")
+
+MANUAL_TYPES = tuple(t.value for t in SignalType)
+DERIVED_TYPES = (
+    "inbound_interest",
+    "meeting_momentum",
+    "engagement_rising",
+    "new_opportunity",
+    "opportunity_probability_increased",
+    "opportunity_value_increased",
+)
+PATTERN_TYPES = ("inbound_interest", "meeting_momentum", "engagement_rising")
+
+
+def _in(column: str, values: tuple[str, ...]) -> str:
+    return f"{column} IN ({', '.join(repr(v) for v in values)})"
 
 
 class BuyingSignal(OrganizationScopedMixin, TimestampMixin, Base):
@@ -111,7 +143,26 @@ class BuyingSignal(OrganizationScopedMixin, TimestampMixin, Base):
         Index(None, "organization_id", "status", "expires_at"),
         Index(None, "organization_id", "opportunity_id"),
         CheckConstraint(enum_check("source", SignalSource), name="source_valid"),
-        CheckConstraint(enum_check("signal_type", SignalType), name="signal_type_valid"),
+        # Manual signals use manual types, derived signals rule names (4D-3).
+        CheckConstraint(
+            f"(source = 'manual' AND {_in('signal_type', MANUAL_TYPES)}) OR "
+            f"(source = 'derived' AND {_in('signal_type', DERIVED_TYPES)})",
+            name="signal_type_matches_source",
+        ),
+        CheckConstraint(
+            "source <> 'manual' OR last_observed_at IS NULL", name="manual_has_no_last_observed"
+        ),
+        # At most ONE active derived pattern signal per company and rule.
+        Index(
+            "uq_buying_signals_active_pattern",
+            "organization_id",
+            "company_id",
+            "signal_type",
+            unique=True,
+            postgresql_where=text(
+                f"source = 'derived' AND status = 'active' AND {_in('signal_type', PATTERN_TYPES)}"
+            ),
+        ),
         CheckConstraint(enum_check("severity", SignalLevel), name="severity_valid"),
         CheckConstraint(enum_check("confidence", SignalLevel), name="confidence_valid"),
         CheckConstraint(enum_check("status", SignalStatus), name="status_valid"),
@@ -153,6 +204,8 @@ class BuyingSignal(OrganizationScopedMixin, TimestampMixin, Base):
     evidence_url: Mapped[str | None] = mapped_column(String(2048))
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Derived pattern signals: the latest qualifying fact (Sprint 4D-3).
+    last_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     dedup_key: Mapped[str | None] = mapped_column(String(200))
     status_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status_changed_by_user_id: Mapped[uuid.UUID | None] = mapped_column(

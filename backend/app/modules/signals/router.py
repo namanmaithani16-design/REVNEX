@@ -16,7 +16,7 @@ from app.modules.companies.service import get_company
 from app.modules.organizations.dependencies import OrganizationContext, require_permission
 from app.modules.organizations.permissions import Permission
 from app.modules.signals import service
-from app.modules.signals.models import SignalLevel, SignalSource, SignalType
+from app.modules.signals.models import DERIVED_TYPES, MANUAL_TYPES, SignalLevel, SignalSource
 from app.modules.signals.schemas import (
     SignalAction,
     SignalCreate,
@@ -31,6 +31,8 @@ router = APIRouter(tags=["buying signals"])
 
 ReadCtx = Annotated[OrganizationContext, Depends(require_permission(Permission.SIGNALS_READ))]
 Paging = Annotated[PageParams, Depends(page_params)]
+# Manual types and automatic rule names (review F2); anything else -> 422.
+_SIGNAL_TYPE_PATTERN = f"^({'|'.join((*MANUAL_TYPES, *DERIVED_TYPES))})$"
 
 
 def _page[T](items: list[T], total: int, paging: PageParams) -> Page[T]:
@@ -53,7 +55,13 @@ async def list_signals(
     ] = "active",
     company_id: uuid.UUID | None = None,
     opportunity_id: uuid.UUID | None = None,
-    signal_type: SignalType | None = None,
+    signal_type: Annotated[
+        str | None,
+        Query(
+            pattern=_SIGNAL_TYPE_PATTERN,
+            description="A manual type or an automatic rule name (Sprint 4D-3).",
+        ),
+    ] = None,
     severity: SignalLevel | None = None,
     source: SignalSource | None = None,
 ) -> Page[SignalRead]:
@@ -64,7 +72,7 @@ async def list_signals(
         paging=paging,
         company_id=company_id,
         opportunity_id=opportunity_id,
-        signal_type=signal_type.value if signal_type else None,
+        signal_type=signal_type,
         severity=severity.value if severity else None,
         source=source.value if source else None,
     )

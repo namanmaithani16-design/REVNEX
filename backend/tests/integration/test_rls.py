@@ -429,10 +429,20 @@ async def test_buying_signal_tables_are_tenant_scoped(
     app_database: Database, database: Database, signalled: tuple[Tenant, Tenant]
 ) -> None:
     a, b = signalled
+    own: dict[str, int] = {}
     async with database.engine.connect() as owner:
         for table in SIGNAL_TABLES:
-            assert await _count(owner, table, "organization_id = :a", a=a.org) == 1, table
-            assert await _count(owner, table, "organization_id = :b", b=b.org) == 1, table
+            # Each tenant has its manual signal (and, since Sprint 4D-3, the
+            # derived new_opportunity signal of its fixture opportunity).
+            own[table] = await _count(owner, table, "organization_id = :a", a=a.org)
+            assert own[table] >= 1, table
+            assert await _count(owner, table, "organization_id = :b", b=b.org) >= 1, table
+        assert (
+            await _count(
+                owner, "buying_signals", "organization_id = :a AND source = 'manual'", a=a.org
+            )
+            == 1
+        )
     for context in (None, str(uuid.uuid4())):  # no context / an unknown organization
         async with app_database.engine.connect() as connection:
             await _as_tenant(connection, context)
@@ -441,7 +451,7 @@ async def test_buying_signal_tables_are_tenant_scoped(
     async with app_database.engine.connect() as connection:
         await _as_tenant(connection, a.org)
         for table in SIGNAL_TABLES:
-            assert await _count(connection, table) == 1, table  # only A's row
+            assert await _count(connection, table) == own[table], table  # only A's rows
             assert await _count(connection, table, "organization_id = :b", b=b.org) == 0, table
         # A lifecycle UPDATE aimed at B's signal touches nothing.
         result = await connection.execute(
@@ -533,6 +543,9 @@ async def test_buying_signals_grants_are_exactly_lifecycle_columns(
         "expires_at",
         "opportunity_id",
         "updated_at",
+        # Sprint 4D-3 (refresh derived signals; manual rows protected by CHECKs):
+        "evidence",
+        "last_observed_at",
     }
     forced = (
         await runtime.execute(

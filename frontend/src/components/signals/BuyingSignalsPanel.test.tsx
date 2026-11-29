@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { AxiosError, AxiosHeaders } from 'axios'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { safeHttpUrl } from '../../lib/signalLabels'
+import { evidenceSummary, safeHttpUrl, signalTypeLabel } from '../../lib/signalLabels'
 import * as opportunityService from '../../services/opportunityService'
 import * as organizationService from '../../services/organizationService'
 import * as signalService from '../../services/signalService'
@@ -55,6 +55,7 @@ function signal(overrides: Partial<BuyingSignal> = {}): BuyingSignal {
     status_changed_by_user_id: null,
     status_reason: null,
     created_by_user_id: 'user-1',
+    last_observed_at: null,
     created_at: '2026-11-28T10:00:00Z',
     updated_at: '2026-11-28T10:00:00Z',
     ...overrides,
@@ -299,5 +300,92 @@ describe('SignalForm', () => {
     await user.click(screen.getByRole('button', { name: 'Save signal' }))
     expect(await screen.findByText('observed_at cannot be in the future.')).toBeInTheDocument()
     expect(screen.getByText('Request validation failed.')).toBeInTheDocument()
+  })
+})
+
+describe('automatic (derived) signals, Sprint 4D-3', () => {
+  it('summarizes evidence per rule from known keys only', () => {
+    expect(
+      evidenceSummary('inbound_interest', {
+        days: ['2026-11-20', '2026-11-25'],
+        counts: { call: 2, email: 1 },
+        activity_ids: ['a1'],
+      }),
+    ).toEqual(['On Nov 20, Nov 25 (UTC)', '2 calls, 1 email'])
+    expect(
+      evidenceSummary('engagement_rising', {
+        previous: { category: 'low', score: 32, computed_at: '2026-10-29T12:00:00Z' },
+        current: { category: 'high', score: 74 },
+      }),
+    ).toEqual(['Engagement Low (32) → High (74) since Oct 29'])
+    expect(
+      evidenceSummary('new_opportunity', { created_at: '2026-11-26T10:00:00Z', created_at_basis: 'crm', source: 'hubspot' }),
+    ).toEqual(['Created Nov 26 in HubSpot'])
+    expect(evidenceSummary('opportunity_probability_increased', { from: '40.00', to: '60.00', changed_via: 'salesforce' })).toEqual([
+      'Probability 40% → 60% (Salesforce)',
+    ])
+    expect(
+      evidenceSummary('opportunity_value_increased', { from: '10000.00', to: '15000.00', currency: 'EUR', changed_via: 'manual' }),
+    ).toEqual(['Amount €10,000.00 → €15,000.00 (edited in REVNEX)'])
+  })
+
+  it('skips malformed or unexpected evidence instead of rendering raw data', () => {
+    expect(evidenceSummary('opportunity_value_increased', { from: '<script>', to: '2', currency: 'USD' })).toEqual([])
+    expect(evidenceSummary('inbound_interest', { days: 'not-a-list', counts: { call: 'x' }, payload: { secret: 1 } })).toEqual([])
+    expect(evidenceSummary('unknown_rule', { anything: 'goes' })).toEqual([])
+    expect(signalTypeLabel('opportunity_probability_increased')).toBe('Probability increased')
+    expect(signalTypeLabel('meeting_momentum')).toBe('Meeting momentum')
+  })
+
+  it('shows an automatic signal with its source, evidence and last observation', async () => {
+    vi.mocked(signalService.listCompanySignals).mockResolvedValue(
+      page([
+        signal({
+          id: 'd1',
+          source: 'derived',
+          signal_type: 'meeting_momentum',
+          model_version: 'signals-v1',
+          severity: 'medium',
+          reason: 'Completed meetings on 2 or more different days within 14 days',
+          evidence: { days: ['2026-11-24', '2026-11-27'], counts: { meeting: 2 } },
+          evidence_url: null,
+          created_by_user_id: null,
+          observed_at: '2026-11-24T10:00:00Z',
+          last_observed_at: '2026-11-27T10:00:00Z',
+        }),
+      ]),
+    )
+    renderWithAuth(<BuyingSignalsPanel companyId="c1" accountOwnerId={null} />, { auth: auth(MANAGER) })
+    const item = await screen.findByRole('listitem', { name: 'Meeting momentum signal' })
+    expect(within(item).getByText('Automatic')).toBeInTheDocument()
+    const evidence = within(item).getByRole('list', { name: 'Evidence' })
+    expect(within(evidence).getByText('On Nov 24, Nov 27 (UTC)')).toBeInTheDocument()
+    expect(within(evidence).getByText('2 meetings')).toBeInTheDocument()
+    expect(within(evidence).getByText('Detected automatically by signals-v1 from data in REVNEX')).toBeInTheDocument()
+    expect(within(item).getByText(/Last seen/)).toBeInTheDocument()
+    expect(within(item).queryByText(/^By /)).not.toBeInTheDocument() // no creator
+    expect(within(item).getByRole('button', { name: 'Dismiss' })).toBeInTheDocument() // manager
+  })
+
+  it('explains automatic resolutions in the history', async () => {
+    const user = userEvent.setup()
+    vi.mocked(signalService.listCompanySignals).mockResolvedValue(
+      page([signal({ source: 'derived', signal_type: 'inbound_interest', created_by_user_id: null })]),
+    )
+    vi.mocked(signalService.listSignalEvents).mockResolvedValue({
+      items: [
+        { id: 'e1', signal_id: 's1', event_type: 'detected', from_status: null, to_status: 'active', actor_user_id: null, reason: null, details: { model_version: 'signals-v1' }, created_at: '2026-11-28T10:00:00Z' },
+        { id: 'e2', signal_id: 's1', event_type: 'auto_resolved', from_status: 'active', to_status: 'resolved', actor_user_id: 'user-2', reason: null, details: { reason_code: 'evidence_removed' }, created_at: '2026-11-28T11:00:00Z' },
+      ],
+      total: 2,
+      page: 1,
+      page_size: 100,
+    })
+    renderWithAuth(<BuyingSignalsPanel companyId="c1" accountOwnerId={null} />, { auth: auth(MANAGER) })
+    await user.click(await screen.findByRole('button', { name: 'Show history' }))
+    const history = await screen.findByRole('list', { name: 'Signal history' })
+    expect(within(history).getByText('Detected automatically')).toBeInTheDocument()
+    expect(within(history).getByText('Resolved automatically')).toBeInTheDocument()
+    expect(within(history).getByText('Because the evidence was removed')).toBeInTheDocument()
   })
 })

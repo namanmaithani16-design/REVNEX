@@ -295,7 +295,7 @@ class FakeSalesforce:
         if path == f"/services/data/{SF_VERSION}/sobjects/Opportunity/describe":
             self.describe_calls += 1
             names = ["Id", "Name", "Amount", "StageName", "CloseDate", "Probability"]
-            names += ["IsClosed", "IsWon", "AccountId", "SystemModstamp"]
+            names += ["IsClosed", "IsWon", "AccountId", "SystemModstamp", "CreatedDate"]
             if self.multi_currency:
                 names.append("CurrencyIsoCode")
             return httpx.Response(

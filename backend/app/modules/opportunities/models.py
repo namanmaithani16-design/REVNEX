@@ -16,13 +16,15 @@ Revenue rules that the schema helps enforce:
 """
 
 import uuid
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     Date,
+    DateTime,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -95,6 +97,12 @@ class Opportunity(OrganizationScopedMixin, TimestampMixin, Base):
             "(source = 'manual') = (integration_connection_id IS NULL)",
             name="source_matches_connection",
         ),
+        # Sprint 4D-3: only CRM opportunities carry the CRM's creation time.
+        CheckConstraint(
+            "source <> 'manual' OR external_created_at IS NULL",
+            name="manual_has_no_external_created_at",
+        ),
+        CheckConstraint("change_revision >= 0", name="change_revision_positive"),
     )
 
     name: Mapped[str] = mapped_column(String(200))
@@ -124,3 +132,10 @@ class Opportunity(OrganizationScopedMixin, TimestampMixin, Base):
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL")
     )
+    # When the deal was created IN THE CRM (HubSpot createdate / Salesforce
+    # CreatedDate), filled once by the sync; NULL = the CRM did not say (never
+    # replaced by REVNEX's import time). Always NULL for manual rows.
+    external_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # +1 for every applied change (manual edit or CRM merge), under the row
+    # lock: a stable identity for "this change" (buying-signal dedup, D1/D13).
+    change_revision: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")

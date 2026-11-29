@@ -350,6 +350,10 @@ export interface Opportunity {
   source: 'manual' | 'hubspot' | 'salesforce'
   integration_connection_id: string | null
   created_by_user_id: string | null
+  /** Creation time in the CRM (Sprint 4D-3); null for manual or when the CRM did not say. */
+  external_created_at: string | null
+  /** +1 per applied change (Sprint 4D-3, read-only). */
+  change_revision: number
   created_at: string
   updated_at: string
 }
@@ -593,6 +597,8 @@ export interface BuyingSignal {
   status_changed_by_user_id: string | null
   status_reason: string | null
   created_by_user_id: string | null
+  /** Derived pattern signals: the latest qualifying fact (Sprint 4D-3). */
+  last_observed_at: string | null
   created_at: string
   updated_at: string
 }
@@ -600,7 +606,15 @@ export interface BuyingSignal {
 export interface BuyingSignalEvent {
   id: string
   signal_id: string
-  event_type: 'created' | 'dismissed' | 'resolved' | 'reactivated' | 'opportunity_unlinked'
+  event_type:
+    | 'created'
+    | 'dismissed'
+    | 'resolved'
+    | 'reactivated'
+    | 'opportunity_unlinked'
+    | 'detected'
+    | 'refreshed'
+    | 'auto_resolved'
   from_status: SignalStatus | null
   to_status: SignalStatus | null
   actor_user_id: string | null

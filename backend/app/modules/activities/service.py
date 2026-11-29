@@ -29,6 +29,7 @@ from app.modules.opportunities.models import Opportunity
 from app.modules.organizations.dependencies import OrganizationContext
 from app.modules.organizations.permissions import Permission
 from app.modules.organizations.service import check_record_owner
+from app.modules.signals.detection import detect_company_signals
 from app.schemas.common import PageParams, like_pattern
 
 RESOURCE = "activity"
@@ -169,6 +170,9 @@ async def create_activity(
     )
     # Engagement history: re-snapshot the company (only if its result changed).
     await refresh_companies(session, ctx.organization_id, [activity.company_id])
+    await detect_company_signals(
+        session, ctx.organization_id, [activity.company_id], actor_user_id=ctx.user_id
+    )
     await session.commit()
     return activity
 
@@ -286,6 +290,12 @@ async def update_activity(
         )
         # Both companies when the activity moved (before/after history stays exact).
         await refresh_companies(session, ctx.organization_id, [company_before, activity.company_id])
+        await detect_company_signals(
+            session,
+            ctx.organization_id,
+            [company_before, activity.company_id],
+            actor_user_id=ctx.user_id,
+        )
     await session.commit()
     return activity
 
@@ -310,4 +320,7 @@ async def delete_activity(
     await session.delete(activity)
     await session.flush()
     await refresh_companies(session, ctx.organization_id, [company_id])
+    await detect_company_signals(
+        session, ctx.organization_id, [company_id], actor_user_id=ctx.user_id
+    )
     await session.commit()

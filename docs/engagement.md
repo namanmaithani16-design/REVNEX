@@ -97,6 +97,8 @@ Candidates come from the `SECURITY DEFINER` function
 window, or whose latest v1 snapshot is still `scored` (so they can decay to
 insufficient data). It is keyset-paged (at most 1000 per call). Each company is
 then scored in a session for **its own organization**, under Row-Level Security.
+Since Sprint 4D-3 the same run also evaluates the `engagement_rising` buying
+signal for that company (see [signals.md](signals.md) section 10).
 
 ## 5. API
 

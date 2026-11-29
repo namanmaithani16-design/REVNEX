@@ -23,6 +23,7 @@ from app.db.tenancy import set_current_organization
 from app.modules.engagement.models import SnapshotTrigger
 from app.modules.engagement.scoring import MODEL_VERSION, WINDOW
 from app.modules.engagement.service import record_if_changed
+from app.modules.signals.detection import detect_engagement_rising
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,8 @@ async def refresh_all(database: Database, *, now: datetime, page_size: int = PAG
                         trigger=SnapshotTrigger.DAILY_REFRESH,
                         as_of=now,
                     )
+                    # Sprint 4D-3: the 30-day comparison moves every day.
+                    await detect_engagement_rising(session, organization_id, company_id, now=now)
                     await session.commit()
                     written += snapshot is not None
             except SQLAlchemyError:

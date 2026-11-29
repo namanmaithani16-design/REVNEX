@@ -9,7 +9,9 @@ import { formatDate, formatDateTime, memberName } from '../../lib/labels'
 import {
   ACTION_LABEL,
   ACTIONS_FROM,
+  AUTO_RESOLVE_REASON,
   EVENT_LABEL,
+  evidenceSummary,
   SEVERITY_TONE,
   STATUS_FILTERS,
   STATUS_LABEL,
@@ -45,6 +47,11 @@ function SignalHistory({ signalId, members }: { signalId: string; members: Membe
           {formatDateTime(event.created_at)}
           {event.actor_user_id ? ` · ${memberName(members, event.actor_user_id)}` : ''}
           {event.reason && <span className="block text-slate-500">“{event.reason}”</span>}
+          {event.event_type === 'auto_resolved' && typeof event.details.reason_code === 'string' && (
+            <span className="block text-slate-500">
+              Because {AUTO_RESOLVE_REASON[event.details.reason_code] ?? 'the rule no longer applies'}
+            </span>
+          )}
         </li>
       ))}
     </ol>
@@ -170,7 +177,9 @@ export function BuyingSignalsPanel({ companyId, accountOwnerId }: { companyId: s
                     <Badge tone={SEVERITY_TONE[signal.severity]}>{`${signal.severity} severity`}</Badge>
                     <Badge tone="neutral">{`${signal.confidence} confidence`}</Badge>
                     <Badge tone={STATUS_TONE[signal.effective_status]}>{STATUS_LABEL[signal.effective_status]}</Badge>
-                    <Badge tone="neutral">{signal.source === 'manual' ? 'Manual' : 'Automatic'}</Badge>
+                    <Badge tone={signal.source === 'manual' ? 'neutral' : 'info'}>
+                      {signal.source === 'manual' ? 'Manual' : 'Automatic'}
+                    </Badge>
                   </div>
                   <div className="flex shrink-0 gap-1">
                     {actions.map((action) => (
@@ -188,9 +197,22 @@ export function BuyingSignalsPanel({ companyId, accountOwnerId }: { companyId: s
                   </div>
                 </div>
                 <p className="mt-2 text-sm whitespace-pre-line text-slate-300">{signal.reason}</p>
+                {signal.source === 'derived' && (
+                  <ul aria-label="Evidence" className="mt-1 space-y-0.5 text-xs text-slate-400">
+                    {evidenceSummary(signal.signal_type, signal.evidence).map((line) => (
+                      <li key={line}>{line}</li>
+                    ))}
+                    <li className="text-slate-500">
+                      Detected automatically by {signal.model_version ?? 'a rule'} from data in REVNEX
+                    </li>
+                  </ul>
+                )}
                 <p className="mt-1 text-xs text-slate-500">
                   {[
                     `Observed ${formatDate(signal.observed_at)}`,
+                    signal.last_observed_at && signal.last_observed_at !== signal.observed_at
+                      ? `Last seen ${formatDate(signal.last_observed_at)}`
+                      : null,
                     signal.expires_at
                       ? `${signal.is_expired ? 'Expired' : 'Expires'} ${formatDate(signal.expires_at)}`
                       : null,

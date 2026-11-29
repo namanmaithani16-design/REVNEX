@@ -342,6 +342,7 @@ describe('IntegrationDetailPage', () => {
       pipeline: 'default', probability: null, expected_close_date: '2027-03-31',
       actual_close_date: null, description: null, source: 'hubspot' as const,
       integration_connection_id: 'conn-1', created_by_user_id: null,
+      external_created_at: null, change_revision: 0,
       created_at: '2026-11-28T10:00:00Z', updated_at: '2026-11-28T10:00:00Z',
     }
     vi.mocked(service.listConnectionOpportunities).mockResolvedValue({

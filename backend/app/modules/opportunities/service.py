@@ -24,7 +24,9 @@ from app.modules.opportunities.schemas import (
 from app.modules.organizations.dependencies import OrganizationContext
 from app.modules.organizations.permissions import Permission
 from app.modules.organizations.service import check_record_owner
+from app.modules.signals.detection import detect_opportunity_signals, opportunity_state
 from app.modules.signals.links import unlink_signals
+from app.modules.signals.rules import ChangeRef
 from app.schemas.common import PageParams, like_pattern
 
 RESOURCE = "opportunity"
@@ -93,6 +95,10 @@ async def create_opportunity(
         resource_type=RESOURCE,
         resource_id=opportunity.id,
         metadata={"status": opportunity.status, "source": opportunity.source},
+    )
+    # Buying signals (Sprint 4D-3): same transaction.
+    await detect_opportunity_signals(
+        session, opportunity, before=None, change=None, actor_user_id=ctx.user_id
     )
     await session.commit()
     return opportunity
@@ -195,9 +201,13 @@ async def update_opportunity(
         raise _invalid(str(exc)) from None
 
     changed = [key for key, value in changes.items() if getattr(opportunity, key) != value]
+    before = opportunity_state(opportunity)
     for key in changed:
         setattr(opportunity, key, changes[key])
     if changed:
+        # Under the row lock taken above: a stable identity for this change
+        # (buying-signal de-duplication, Sprint 4D-3; never the current time).
+        opportunity.change_revision += 1
         await session.flush()
         record_event(
             session,
@@ -207,6 +217,15 @@ async def update_opportunity(
             resource_type=RESOURCE,
             resource_id=opportunity.id,
             metadata={"changed_fields": sorted(changed), "status": opportunity.status},
+        )
+        # Buying signals (Sprint 4D-3): the change is identified by the new
+        # change_revision (stable under retries), never by the current time.
+        await detect_opportunity_signals(
+            session,
+            opportunity,
+            before=before,
+            change=ChangeRef(via="manual", at=_today(), revision=opportunity.change_revision),
+            actor_user_id=ctx.user_id,
         )
     await session.commit()
     return opportunity

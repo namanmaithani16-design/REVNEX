@@ -805,3 +805,31 @@ async def test_salesforce_opportunity_amounts_are_decimals_and_currency_is_detec
     )
     assert multi.records[0].fields["currency"] == "EUR"
     assert crm.salesforce.describe_calls == 2  # once per sync start
+
+
+def test_hubspot_record_version_falls_back_to_updated_at(http: httpx.AsyncClient) -> None:
+    """Buying-signal de-duplication (Sprint 4D-3) keys CRM changes on this
+    version: hs_lastmodifieddate first, HubSpot's record updatedAt as fallback,
+    None (-> transition skipped and reported) when neither exists."""
+    provider = HubSpotProvider(http, integration_settings())
+    records = provider._records(
+        SyncObjectType.DEAL,
+        {
+            "results": [
+                {
+                    "id": "1",
+                    "properties": {"hs_lastmodifieddate": "2026-11-20T10:00:00Z"},
+                    "updatedAt": "2026-11-21T10:00:00Z",
+                },
+                {"id": "2", "properties": {}, "updatedAt": "2026-11-22T10:00:00.123Z"},
+                {"id": "3", "properties": {"createdate": "2026-11-01T08:00:00Z"}},
+            ]
+        },
+        "hs_lastmodifieddate",
+    )
+    assert [r.updated_at for r in records] == [
+        datetime(2026, 11, 20, 10, tzinfo=UTC),
+        datetime(2026, 11, 22, 10, 0, 0, 123000, tzinfo=UTC),
+        None,
+    ]
+    assert records[2].fields["created_at"] == "2026-11-01T08:00:00Z"

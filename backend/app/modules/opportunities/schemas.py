@@ -119,6 +119,9 @@ class OpportunityRead(ReadModel):
     source: OpportunitySource
     integration_connection_id: uuid.UUID | None
     created_by_user_id: uuid.UUID | None
+    # Read-only (Sprint 4D-3): set by the CRM sync / on every change.
+    external_created_at: datetime | None
+    change_revision: int
     created_at: datetime
     updated_at: datetime
 

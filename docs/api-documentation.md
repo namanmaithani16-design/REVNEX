@@ -340,6 +340,8 @@ Manual signals with a lifecycle and history. Full rules: [signals.md](signals.md
 | `POST /signals/{id}/dismiss` / `resolve` / `reactivate` | `signals:update_own` (created it, or currently owns the company's account) / `signals:update_any` | Lifecycle only; optional `reason`; `reactivate` renews `expires_at` |
 | `GET /signals/{id}/events` | `signals:read` | History, oldest first |
 
+Automatic signals (Sprint 4D-3, `source = derived`, `model_version = signals-v1`, `last_observed_at`) appear in the same lists and support the same lifecycle; see [signals.md](signals.md) section 10. Reactivating an old automatic pattern signal while a newer one is active → `409 active_signal_exists`. Opportunities now also return the read-only `external_created_at` (CRM creation time) and `change_revision`.
+
 There is no update endpoint: a signal's facts are immutable. Requests reject unknown fields (`source`, `model_version`, `evidence`, `dedup_key`, `status` → `422`). Errors: `409 invalid_signal_transition` (`details.current_status`), `422 inconsistent_associations` (opportunity of another company), `403 not_record_owner`, `404` for another organization's records. Deleting an opportunity unlinks its signals in the same transaction (`opportunity.deleted` audit metadata: `signals_unlinked`).
 
 ## 5a. Integrations (Sprint 3)

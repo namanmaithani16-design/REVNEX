@@ -98,6 +98,8 @@ _OBJECTS: dict[SyncObjectType, tuple[str, list[str], str | None]] = {
             "IsWon",
             "AccountId",
             "SystemModstamp",
+            # Creation time in Salesforce (Sprint 4D-3, buying signals).
+            "CreatedDate",
         ],
         None,
     ),
@@ -215,6 +217,7 @@ _OPPORTUNITY_FIELDS = {
     "IsWon": "is_won",
     "IsClosed": "is_closed",
     "AccountId": "company_external_id",
+    "CreatedDate": "created_at",
 }
 
 
