@@ -55,6 +55,14 @@ class Permission(StrEnum):
     ACTIVITIES_DELETE_OWN = "activities:delete_own"
     ACTIVITIES_DELETE_ANY = "activities:delete_any"
 
+    # Buying signals (Sprint 4D-2). UPDATE_OWN / UPDATE_ANY authorize ONLY the
+    # lifecycle actions (dismiss, resolve, reactivate); signal facts are
+    # immutable. "Own" = you created the signal or own its company's account.
+    SIGNALS_READ = "signals:read"
+    SIGNALS_CREATE = "signals:create"
+    SIGNALS_UPDATE_OWN = "signals:update_own"
+    SIGNALS_UPDATE_ANY = "signals:update_any"
+
     # Set a record's owner to someone other than yourself.
     RECORDS_ASSIGN = "records:assign"
 
@@ -84,6 +92,9 @@ _MEMBER = frozenset(
         Permission.ACTIVITIES_CREATE,
         Permission.ACTIVITIES_UPDATE_OWN,
         Permission.ACTIVITIES_DELETE_OWN,
+        Permission.SIGNALS_READ,
+        Permission.SIGNALS_CREATE,
+        Permission.SIGNALS_UPDATE_OWN,
         Permission.INTEGRATIONS_READ,
     }
 )
@@ -98,6 +109,7 @@ _MANAGER = _MEMBER | {
     Permission.OPPORTUNITIES_DELETE,
     Permission.ACTIVITIES_UPDATE_ANY,
     Permission.ACTIVITIES_DELETE_ANY,
+    Permission.SIGNALS_UPDATE_ANY,
     Permission.RECORDS_ASSIGN,
     Permission.INTEGRATIONS_SYNC,
 }

@@ -9,6 +9,7 @@ import { Button, ButtonLink } from '../../components/ui/Button'
 import { ActivityTimeline } from '../../components/activities/ActivityTimeline'
 import { EngagementPanel } from '../../components/engagement/EngagementPanel'
 import { RevenuePanel } from '../../components/revenue/RevenuePanel'
+import { BuyingSignalsPanel } from '../../components/signals/BuyingSignalsPanel'
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog'
 import { Panel } from '../../components/ui/Panel'
 import { LoadingBlock } from '../../components/ui/Spinner'
@@ -262,6 +263,13 @@ export function CompanyDetailPage() {
           <EngagementPanel companyId={company.id} refreshKey={activityVersion} />
         </Panel>
       </div>
+      {can('signals:read') && (
+        <div className="mt-6">
+          <Panel title="Buying signals">
+            <BuyingSignalsPanel companyId={company.id} accountOwnerId={company.owner_user_id} />
+          </Panel>
+        </div>
+      )}
       {can('opportunities:read') && (
         <div className="mt-6">
           <Panel title="Revenue">
@@ -278,7 +286,7 @@ export function CompanyDetailPage() {
         onCancel={onCancelDelete}
       >
         This permanently deletes the company. Its contacts and leads are kept but will no longer be
-        linked to it.
+        linked to it. Its buying signals and their history are permanently deleted.
       </ConfirmDialog>
     </>
   )

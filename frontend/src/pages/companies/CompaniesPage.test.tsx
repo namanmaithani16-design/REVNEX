@@ -29,6 +29,7 @@ const ACME: Company = {
   description: null,
   linkedin_url: null,
   lifecycle_stage: 'customer',
+  owner_user_id: null,
   created_by_user_id: 'user-1',
   created_at: '2026-11-27T00:00:00Z',
   updated_at: '2026-11-27T00:00:00Z',

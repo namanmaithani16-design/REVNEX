@@ -43,6 +43,8 @@
 | `contacts` | People | `UNIQUE(organization_id, email)`; composite FKs to company and owner (below) |
 | `leads` | Potential buyers | composite FKs to company, contact, owner; CHECK status/source/rating; CHECK converted ⇒ `converted_at` set |
 | `opportunities` | Potential deals (Sprint 4, migration 0007) | composite FKs to company, contact, owner (member) and integration connection; CHECK status ∈ open/won/lost, source ∈ manual/hubspot/salesforce, amount ≥ 0, probability 0–100, currency `^[A-Z]{3}$`, open ⇒ no `actual_close_date`, `source = manual` ⇔ no connection; money `NUMERIC(18,2)` + its own currency; indexes on (org, company / contact / owner / status / expected_close_date / created_at); `pipeline` label (0008). CRM deals map to rows here through `external_record_mappings` (`internal_record_type = 'opportunity'`, migration 0008) |
+| `buying_signals` | Buying signals (Sprint 4D-2, migration 0011; see [signals.md](signals.md)) | composite FK to company **ON DELETE CASCADE** (deliberate retention policy: a company's signals and their history are deleted with it); optional composite FK to opportunity (no cascade: the service unlinks in the same transaction); CHECKs: enums, manual ⇒ no `model_version` / `dedup_key` and empty `evidence`, derived ⇒ `model_version` and no creator, `evidence` is an object, http(s) `evidence_url`, non-blank reason, expiry after observation; unique (org, `dedup_key`). Runtime role: SELECT, INSERT, UPDATE on the **lifecycle columns only** |
+| `buying_signal_events` | Append-only history of each signal (migration 0011) | composite FK to its signal ON DELETE CASCADE; runtime role SELECT and INSERT only |
 | `engagement_snapshots` | Append-only history of company engagement results (Sprint 4C, migration 0010; see [engagement.md](engagement.md)) | composite FK to company **ON DELETE CASCADE** (derived data); `model_version`; CHECK status ∈ scored/insufficient_data, trigger ∈ activity_change/daily_refresh, category ∈ low/medium/high, score 0–100, score and category present exactly when `scored`; `factors`/`coverage` JSONB; index (org, company, model_version, computed_at). Runtime role: **SELECT and INSERT only** |
 | `activities` | Customer interactions: calls, meetings, emails, notes (Sprint 4B, migration 0009) | composite FKs to company, contact, lead, opportunity, owner (member) and integration connection, **no cascades** from linked records (the services clear the link on delete); CHECK type, source, direction only for call/email, duration 0–1440 only for call/meeting, `source = manual` ⇔ no connection; `occurred_at` timestamptz (may be future = scheduled); timeline indexes (org, [link,] occurred_at). Separate from `audit_events` |
 | `audit_events` | Who did what, when | indexes `(organization_id, created_at)`, `(actor_user_id, created_at)`; JSONB `metadata` |
@@ -101,7 +103,7 @@ Two logins, two jobs:
 
 ## 3b. Row-Level Security design
 
-**Tables with RLS (ENABLE + FORCE):** `companies`, `contacts`, `leads`, `organizations`, `organization_memberships`, `audit_events`; the nine integration tables (section 3c); `opportunities` and `activities` (Sprint 4, same four per-command policies as `companies`); `engagement_snapshots` (Sprint 4C: SELECT and INSERT policies only, append-only).
+**Tables with RLS (ENABLE + FORCE):** `companies`, `contacts`, `leads`, `organizations`, `organization_memberships`, `audit_events`; the nine integration tables (section 3c); `opportunities` and `activities` (Sprint 4, same four per-command policies as `companies`); `engagement_snapshots` (Sprint 4C: SELECT and INSERT policies only, append-only); `buying_signals` (Sprint 4D-2: SELECT, INSERT, UPDATE policies; UPDATE granted on lifecycle columns only) and `buying_signal_events` (SELECT and INSERT only).
 
 **Tenant context** lives in two *transaction-local* settings, set by the API (`app/db/tenancy.py`) with `set_config(name, value, is_local => true)`:
 
@@ -182,7 +184,7 @@ cd backend
 
 alembic upgrade head                                  # apply all migrations as the OWNER (MIGRATION_DATABASE_URL); safe to repeat
 python -m app.db.provision                            # give revnex_app its password from DATABASE_URL (safe to repeat)
-alembic current                                       # should print: 0010 (head)
+alembic current                                       # should print: 0011 (head)
 alembic history                                       # list all revisions
 alembic check                                         # fails if models changed without a migration
 alembic revision --autogenerate -m "add opportunities"  # generate a new migration from model changes

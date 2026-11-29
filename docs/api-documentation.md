@@ -327,6 +327,21 @@ Read-only, per currency, permission `opportunities:read`. Full rules and example
 
 Amounts are decimal strings. Different currencies are never added together and no exchange rate is applied. Errors: `422 invalid_period` (`closed_from` after `closed_to`), `422` for a malformed currency, `404` for another organization's `company_id`.
 
+## 5e. Buying signals (Sprint 4D-2)
+
+Manual signals with a lifecycle and history. Full rules: [signals.md](signals.md).
+
+| Method & path | Permission | Purpose |
+|---|---|---|
+| `GET /signals?status=&company_id=&opportunity_id=&signal_type=&severity=&source=` | `signals:read` | Organization's signals; `status` = `active` (default), `expired`, `dismissed`, `resolved`, `all` |
+| `GET /companies/{id}/signals?status=` | `signals:read` | One company's signals |
+| `POST /companies/{id}/signals` | `signals:create` | Record a manual signal → `201` |
+| `GET /signals/{id}` | `signals:read` | One signal (`effective_status`, `is_expired`) |
+| `POST /signals/{id}/dismiss` / `resolve` / `reactivate` | `signals:update_own` (created it, or currently owns the company's account) / `signals:update_any` | Lifecycle only; optional `reason`; `reactivate` renews `expires_at` |
+| `GET /signals/{id}/events` | `signals:read` | History, oldest first |
+
+There is no update endpoint: a signal's facts are immutable. Requests reject unknown fields (`source`, `model_version`, `evidence`, `dedup_key`, `status` → `422`). Errors: `409 invalid_signal_transition` (`details.current_status`), `422 inconsistent_associations` (opportunity of another company), `403 not_record_owner`, `404` for another organization's records. Deleting an opportunity unlinks its signals in the same transaction (`opportunity.deleted` audit metadata: `signals_unlinked`).
+
 ## 5a. Integrations (Sprint 3)
 
 All under `/api/v1/integrations`, organization-scoped (`X-Organization-ID`). **No response ever contains an OAuth token.** Full design: [integrations.md](integrations.md).

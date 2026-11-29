@@ -150,6 +150,8 @@ export interface Company {
   description: string | null
   linkedin_url: string | null
   lifecycle_stage: CompanyLifecycleStage
+  /** Account owner (Sprint 4A-1); null = none. */
+  owner_user_id: string | null
   created_by_user_id: string | null
   created_at: string
   updated_at: string
@@ -545,4 +547,64 @@ export interface RevenueByCompany {
   page: number
   page_size: number
   without_company: { count: number; amount: string }
+}
+
+// --- Buying signals (Sprint 4D-2) ---------------------------------------------------------
+
+export type SignalType =
+  | 'budget_confirmed'
+  | 'champion_identified'
+  | 'expansion_interest'
+  | 'competitor_evaluation'
+  | 'executive_engagement'
+  | 'hiring'
+  | 'funding'
+  | 'other'
+export type SignalLevel = 'low' | 'medium' | 'high'
+export type SignalStatus = 'active' | 'dismissed' | 'resolved'
+/** "expired" is computed by the API (an active signal past its expiry); never stored. */
+export type SignalEffectiveStatus = SignalStatus | 'expired'
+export type SignalStatusFilter = SignalEffectiveStatus | 'all'
+export type SignalAction = 'dismiss' | 'resolve' | 'reactivate'
+
+/** A buying signal. Its facts never change; only the lifecycle does. */
+export interface BuyingSignal {
+  id: string
+  organization_id: string
+  company_id: string
+  company_name: string
+  opportunity_id: string | null
+  opportunity_name: string | null
+  source: 'manual' | 'derived'
+  /** One of SignalType for manual signals; derived rule names arrive in a later sprint. */
+  signal_type: string
+  model_version: string | null
+  severity: SignalLevel
+  confidence: SignalLevel
+  status: SignalStatus
+  effective_status: SignalEffectiveStatus
+  is_expired: boolean
+  reason: string
+  evidence: Record<string, unknown>
+  evidence_url: string | null
+  observed_at: string
+  expires_at: string | null
+  status_changed_at: string | null
+  status_changed_by_user_id: string | null
+  status_reason: string | null
+  created_by_user_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface BuyingSignalEvent {
+  id: string
+  signal_id: string
+  event_type: 'created' | 'dismissed' | 'resolved' | 'reactivated' | 'opportunity_unlinked'
+  from_status: SignalStatus | null
+  to_status: SignalStatus | null
+  actor_user_id: string | null
+  reason: string | null
+  details: Record<string, unknown>
+  created_at: string
 }

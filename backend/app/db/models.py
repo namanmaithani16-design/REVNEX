@@ -15,5 +15,6 @@ from app.modules.integrations import models as integrations_models  # noqa: F401
 from app.modules.leads import models as leads_models  # noqa: F401
 from app.modules.opportunities import models as opportunities_models  # noqa: F401
 from app.modules.organizations import models as organizations_models  # noqa: F401
+from app.modules.signals import models as signals_models  # noqa: F401
 
 metadata = Base.metadata

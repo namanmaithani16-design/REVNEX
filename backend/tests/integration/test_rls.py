@@ -405,3 +405,142 @@ async def test_engagement_candidates_function_is_narrow(
     assert list(result.keys()) == ["organization_id", "company_id"]
     pairs = {(str(r[0]), str(r[1])) for r in result}
     assert {(a.org, a.company["id"]), (b.org, b.company["id"])} <= pairs
+
+
+# --- Buying signals (Sprint 4D-2): tenant-scoped, lifecycle-only updates, append-only events --
+
+
+@pytest.fixture
+async def signalled(tenants: tuple[Tenant, Tenant]) -> tuple[Tenant, Tenant]:
+    """One manual buying signal (and its "created" event) per tenant."""
+    for tenant in tenants:
+        response = await tenant.owner.post(
+            f"/api/v1/companies/{tenant.company['id']}/signals",
+            json={"signal_type": "budget_confirmed", "reason": "Budget approved"},
+        )
+        assert response.status_code == 201, response.text
+    return tenants
+
+
+SIGNAL_TABLES = ("buying_signals", "buying_signal_events")
+
+
+async def test_buying_signal_tables_are_tenant_scoped(
+    app_database: Database, database: Database, signalled: tuple[Tenant, Tenant]
+) -> None:
+    a, b = signalled
+    async with database.engine.connect() as owner:
+        for table in SIGNAL_TABLES:
+            assert await _count(owner, table, "organization_id = :a", a=a.org) == 1, table
+            assert await _count(owner, table, "organization_id = :b", b=b.org) == 1, table
+    for context in (None, str(uuid.uuid4())):  # no context / an unknown organization
+        async with app_database.engine.connect() as connection:
+            await _as_tenant(connection, context)
+            for table in SIGNAL_TABLES:
+                assert await _count(connection, table) == 0, (table, context)
+    async with app_database.engine.connect() as connection:
+        await _as_tenant(connection, a.org)
+        for table in SIGNAL_TABLES:
+            assert await _count(connection, table) == 1, table  # only A's row
+            assert await _count(connection, table, "organization_id = :b", b=b.org) == 0, table
+        # A lifecycle UPDATE aimed at B's signal touches nothing.
+        result = await connection.execute(
+            text("UPDATE buying_signals SET status_reason = 'x' WHERE organization_id = :b"),
+            {"b": b.org},
+        )
+        assert result.rowcount == 0  # type: ignore[attr-defined]
+
+
+async def test_buying_signal_tables_reject_cross_tenant_inserts(
+    app_database: Database, database: Database, signalled: tuple[Tenant, Tenant]
+) -> None:
+    a, b = signalled
+    async with database.engine.connect() as owner:
+        b_signal = await owner.scalar(
+            text("SELECT id FROM buying_signals WHERE organization_id = :b"), {"b": b.org}
+        )
+    statements = (
+        "INSERT INTO buying_signals (organization_id, company_id, source, signal_type, severity, "
+        "confidence, reason, observed_at) VALUES (:b, :company, 'manual', 'other', 'low', 'low', "
+        "'r', now())",
+        "INSERT INTO buying_signal_events (organization_id, signal_id, event_type) "
+        "VALUES (:b, :signal, 'created')",
+    )
+    for statement in statements:
+        async with app_database.engine.connect() as connection:
+            await _as_tenant(connection, a.org)
+            with pytest.raises(DBAPIError, match="row-level security"):
+                await connection.execute(
+                    text(statement), {"b": b.org, "company": b.company["id"], "signal": b_signal}
+                )
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE buying_signal_events SET reason = 'rewritten'",  # history is append-only
+        "DELETE FROM buying_signal_events",
+        "TRUNCATE buying_signal_events",
+        "DELETE FROM buying_signals",  # signals go only with their company
+        "TRUNCATE buying_signals",
+        "UPDATE buying_signals SET severity = 'low'",  # facts are immutable
+        "UPDATE buying_signals SET reason = 'rewritten'",
+        "UPDATE buying_signals SET organization_id = organization_id",
+    ],
+)
+async def test_buying_signal_tables_refuse_rewrites_even_of_own_rows(
+    app_database: Database, signalled: tuple[Tenant, Tenant], statement: str
+) -> None:
+    a, _ = signalled
+    async with app_database.engine.connect() as connection:
+        await _as_tenant(connection, a.org)
+        with pytest.raises(DBAPIError, match="permission denied"):
+            await connection.execute(text(statement))
+
+
+async def test_buying_signals_grants_are_exactly_lifecycle_columns(
+    runtime: AsyncConnection,
+) -> None:
+    table_privileges = (
+        await runtime.execute(
+            text(
+                "SELECT table_name, privilege_type FROM information_schema.role_table_grants "
+                "WHERE grantee = 'revnex_app' AND table_name = ANY(:tables) ORDER BY 1, 2"
+            ),
+            {"tables": list(SIGNAL_TABLES)},
+        )
+    ).all()
+    assert [tuple(row) for row in table_privileges] == [
+        ("buying_signal_events", "INSERT"),
+        ("buying_signal_events", "SELECT"),
+        ("buying_signals", "INSERT"),
+        ("buying_signals", "SELECT"),
+    ]
+    updatable = (
+        await runtime.execute(
+            text(
+                "SELECT column_name FROM information_schema.column_privileges "
+                "WHERE grantee = 'revnex_app' AND table_name = 'buying_signals' "
+                "AND privilege_type = 'UPDATE'"
+            )
+        )
+    ).scalars()
+    assert set(updatable) == {
+        "status",
+        "status_changed_at",
+        "status_changed_by_user_id",
+        "status_reason",
+        "expires_at",
+        "opportunity_id",
+        "updated_at",
+    }
+    forced = (
+        await runtime.execute(
+            text(
+                "SELECT relname FROM pg_class WHERE relname = ANY(:tables) "
+                "AND relrowsecurity AND relforcerowsecurity"
+            ),
+            {"tables": list(SIGNAL_TABLES)},
+        )
+    ).scalars()
+    assert set(forced) == set(SIGNAL_TABLES)

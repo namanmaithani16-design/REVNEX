@@ -24,6 +24,7 @@ from app.modules.opportunities.schemas import (
 from app.modules.organizations.dependencies import OrganizationContext
 from app.modules.organizations.permissions import Permission
 from app.modules.organizations.service import check_record_owner
+from app.modules.signals.links import unlink_signals
 from app.schemas.common import PageParams, like_pattern
 
 RESOURCE = "opportunity"
@@ -222,6 +223,11 @@ async def delete_opportunity(
     activities = await unlink_activities(
         session, ctx.organization_id, "opportunity_id", opportunity.id
     )
+    # Same transaction: signals keep everything but the link, each gets an
+    # ``opportunity_unlinked`` event; any failure rolls back the whole deletion.
+    signals = await unlink_signals(
+        session, ctx.organization_id, opportunity.id, actor_user_id=ctx.user_id
+    )
     record_event(
         session,
         AuditEventType.OPPORTUNITY_DELETED,
@@ -233,6 +239,7 @@ async def delete_opportunity(
             "status": opportunity.status,
             "source": opportunity.source,
             "activities_unlinked": activities,
+            "signals_unlinked": signals,
         },
     )
     await session.delete(opportunity)
