@@ -277,7 +277,8 @@ alembic upgrade head
 | Backend exits: `database_url Field required` | `backend\.env` missing | `Copy-Item backend\.env.example backend\.env` |
 | `DATABASE_URL must use the async driver` | URL starts with `postgresql://` | Change it to `postgresql+asyncpg://` |
 | Readiness shows `"redis": "unavailable"` | Redis container not running, or wrong `REDIS_URL` | `docker compose ps`; or clear `REDIS_URL` in `backend\.env` to run without Redis |
-| Frontend badge says "API offline" | Backend not running or wrong `VITE_API_BASE_URL` | Start backend; check `frontend\.env.local`; restart `npm run dev` after env changes |
+| Frontend badge says "API offline" | The last check ran while nothing answered on the API URL (backend not started yet, restarting, or wrong `VITE_API_BASE_URL`) | Check `curl.exe http://127.0.0.1:8000/api/v1/health` first. If it answers, click **Refresh** in System Status or switch back to the tab (it re-checks on focus, and every 30 s). Otherwise start the backend; check `frontend\.env.local`; restart `npm run dev` after env changes |
+| `http://127.0.0.1:5173` refuses to connect | Vite listens on `localhost` (IPv6 `::1` on Windows) only | Open **http://localhost:5173** (also required for the sign-in cookie, see above) |
 | Browser console shows a CORS error | Frontend origin not in `CORS_ORIGINS` | Add it to `backend\.env` and restart the backend |
 | `Activate.ps1 cannot be loaded` | PowerShell execution policy | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` |
 | VS Code says packages are "not installed" | VS Code is using the wrong Python | Ctrl+Shift+P → "Python: Select Interpreter" → `backend\.venv` |
