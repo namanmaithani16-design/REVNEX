@@ -21,6 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from app.db.session import Database
 from app.db.tenancy import set_current_organization, set_current_user
 from app.modules.companies.models import Company
+from app.modules.intelligence import models as intelligence_models
+from app.modules.intelligence import store
 from tests.conftest import make_settings
 from tests.integration.test_tenant_isolation import Tenant, _tenant
 
@@ -557,3 +559,251 @@ async def test_buying_signals_grants_are_exactly_lifecycle_columns(
         )
     ).scalars()
     assert set(forced) == set(SIGNAL_TABLES)
+
+
+# --- Stored priorities (Sprint 4E-3b.1): tenant-scoped, column-restricted, no new functions --
+
+PRIORITY_TABLES = ("company_priorities", "opportunity_priorities", "priority_fanout_requests")
+
+
+@pytest.fixture
+async def prioritized(
+    app_database: Database, tenants: tuple[Tenant, Tenant]
+) -> tuple[Tenant, Tenant]:
+    """Per tenant: a pending company row, a pending orphan row, a fan-out request."""
+    for tenant in tenants:
+        org = uuid.UUID(tenant.org)
+        async with app_database.session_factory() as session:
+            await set_current_organization(session, org)
+            await store.mark_companies_dirty(session, org, [uuid.UUID(tenant.company["id"])])
+            await store.mark_orphans_dirty(session, org, [uuid.UUID(tenant.opportunity["id"])])
+            await store.request_fanout(session, org, "USD")
+            await session.commit()
+    return tenants
+
+
+async def test_priority_tables_are_tenant_scoped(
+    app_database: Database, database: Database, prioritized: tuple[Tenant, Tenant]
+) -> None:
+    a, b = prioritized
+    async with database.engine.connect() as owner:
+        for table in PRIORITY_TABLES:
+            assert await _count(owner, table, "organization_id = :a", a=a.org) == 1, table
+            assert await _count(owner, table, "organization_id = :b", b=b.org) == 1, table
+    for context in (None, str(uuid.uuid4())):  # no context / an unknown organization
+        async with app_database.engine.connect() as connection:
+            await _as_tenant(connection, context)
+            for table in PRIORITY_TABLES:
+                assert await _count(connection, table) == 0, (table, context)
+    async with app_database.engine.begin() as connection:
+        await _as_tenant(connection, a.org)
+        for table in PRIORITY_TABLES:
+            assert await _count(connection, table) == 1, table  # only A's row
+            assert await _count(connection, table, "organization_id = :b", b=b.org) == 0, table
+            updated = await connection.execute(
+                text(f"UPDATE {table} SET updated_at = now() WHERE organization_id = :b"),
+                {"b": b.org},
+            )
+            assert updated.rowcount == 0, table  # type: ignore[attr-defined]
+        for table in PRIORITY_TABLES[:2]:  # the fan-out table has no DELETE at all
+            deleted = await connection.execute(
+                text(f"DELETE FROM {table} WHERE organization_id = :b"), {"b": b.org}
+            )
+            assert deleted.rowcount == 0, table  # type: ignore[attr-defined]
+    async with database.engine.connect() as owner:  # B's rows are untouched
+        for table in PRIORITY_TABLES:
+            assert await _count(owner, table, "organization_id = :b", b=b.org) == 1, table
+
+
+async def test_priority_tables_reject_cross_tenant_inserts(
+    app_database: Database, prioritized: tuple[Tenant, Tenant]
+) -> None:
+    a, b = prioritized
+    params = {
+        "a": a.org,
+        "b": b.org,
+        "company": b.company["id"],
+        "opportunity": b.opportunity["id"],
+    }
+    rls = (
+        "INSERT INTO company_priorities (organization_id, company_id, model_version) "
+        "VALUES (:b, :company, 'priority-v1')",
+        "INSERT INTO opportunity_priorities (organization_id, opportunity_id, model_version) "
+        "VALUES (:b, :opportunity, 'priority-v1')",
+        "INSERT INTO priority_fanout_requests (organization_id, currency) VALUES (:b, 'EUR')",
+    )
+    for statement in rls:
+        async with app_database.engine.connect() as connection:
+            await _as_tenant(connection, a.org)
+            with pytest.raises(DBAPIError, match="row-level security"):
+                await connection.execute(text(statement), params)
+    # Own organization, but ANOTHER tenant's company / opportunity: the composite FKs refuse.
+    composite = (
+        (
+            "INSERT INTO company_priorities (organization_id, company_id, model_version) "
+            "VALUES (:a, :company, 'priority-v1')",
+            "fk_company_priorities_company_same_org",
+        ),
+        (
+            "INSERT INTO opportunity_priorities (organization_id, opportunity_id, model_version) "
+            "VALUES (:a, :opportunity, 'priority-v1')",
+            "fk_opportunity_priorities_opportunity_same_org",
+        ),
+    )
+    for statement, constraint in composite:
+        async with app_database.engine.connect() as connection:
+            await _as_tenant(connection, a.org)
+            with pytest.raises(DBAPIError, match=constraint):
+                await connection.execute(text(statement), params)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        # Identity columns are never updatable (column-level grants).
+        "UPDATE company_priorities SET organization_id = organization_id",
+        "UPDATE company_priorities SET company_id = company_id",
+        "UPDATE company_priorities SET id = id",
+        "UPDATE company_priorities SET created_at = now()",
+        "UPDATE opportunity_priorities SET organization_id = organization_id",
+        "UPDATE opportunity_priorities SET opportunity_id = opportunity_id",
+        "UPDATE opportunity_priorities SET created_at = now()",
+        "UPDATE priority_fanout_requests SET organization_id = organization_id",
+        "UPDATE priority_fanout_requests SET currency = 'EUR'",
+        # Fan-out requests go only with their organization.
+        "DELETE FROM priority_fanout_requests",
+        # TRUNCATE ignores RLS, so it is never granted.
+        "TRUNCATE company_priorities",
+        "TRUNCATE opportunity_priorities",
+        "TRUNCATE priority_fanout_requests",
+    ],
+)
+async def test_priority_tables_refuse_identity_rewrites(
+    app_database: Database, prioritized: tuple[Tenant, Tenant], statement: str
+) -> None:
+    a, _ = prioritized
+    async with app_database.engine.connect() as connection:
+        await _as_tenant(connection, a.org)
+        with pytest.raises(DBAPIError, match="permission denied"):
+            await connection.execute(text(statement))
+
+
+async def test_the_generated_dirty_flag_cannot_be_written(
+    app_database: Database, prioritized: tuple[Tenant, Tenant]
+) -> None:
+    a, _ = prioritized
+    for table in PRIORITY_TABLES[:2]:
+        async with app_database.engine.connect() as connection:
+            await _as_tenant(connection, a.org)
+            with pytest.raises(DBAPIError, match=r"permission denied|can only be updated to"):
+                await connection.execute(text(f"UPDATE {table} SET dirty = false"))
+
+
+async def test_priority_grants_policies_and_forced_rls_are_exact(
+    runtime: AsyncConnection,
+) -> None:
+    tables = list(PRIORITY_TABLES)
+    table_privileges = (
+        await runtime.execute(
+            text(
+                "SELECT table_name, privilege_type FROM information_schema.role_table_grants "
+                "WHERE grantee = 'revnex_app' AND table_name = ANY(:tables) ORDER BY 1, 2"
+            ),
+            {"tables": tables},
+        )
+    ).all()
+    assert [tuple(row) for row in table_privileges] == [
+        ("company_priorities", "DELETE"),
+        ("company_priorities", "INSERT"),
+        ("company_priorities", "SELECT"),
+        ("opportunity_priorities", "DELETE"),
+        ("opportunity_priorities", "INSERT"),
+        ("opportunity_priorities", "SELECT"),
+        ("priority_fanout_requests", "INSERT"),
+        ("priority_fanout_requests", "SELECT"),
+    ]
+    expected_updates = {
+        "company_priorities": set(
+            intelligence_models.updatable_columns(
+                intelligence_models.CompanyPriorityRecord, intelligence_models.COMPANY_IMMUTABLE
+            )
+        ),
+        "opportunity_priorities": set(
+            intelligence_models.updatable_columns(
+                intelligence_models.OpportunityPriorityRecord,
+                intelligence_models.OPPORTUNITY_IMMUTABLE,
+            )
+        ),
+        "priority_fanout_requests": set(intelligence_models.FANOUT_UPDATABLE),
+    }
+    for table, expected in expected_updates.items():
+        updatable = (
+            await runtime.execute(
+                text(
+                    "SELECT column_name FROM information_schema.column_privileges "
+                    "WHERE grantee = 'revnex_app' AND table_name = :table "
+                    "AND privilege_type = 'UPDATE'"
+                ),
+                {"table": table},
+            )
+        ).scalars()
+        assert set(updatable) == expected, table
+        assert not {"id", "organization_id", "created_at", "dirty"} & expected
+    public = await runtime.scalar(
+        text(
+            "SELECT count(*) FROM information_schema.role_table_grants "
+            "WHERE grantee = 'PUBLIC' AND table_name = ANY(:tables)"
+        ),
+        {"tables": tables},
+    )
+    assert public == 0
+    forced = (
+        await runtime.execute(
+            text(
+                "SELECT relname FROM pg_class WHERE relname = ANY(:tables) "
+                "AND relrowsecurity AND relforcerowsecurity"
+            ),
+            {"tables": tables},
+        )
+    ).scalars()
+    assert set(forced) == set(PRIORITY_TABLES)
+    policies = (
+        await runtime.execute(
+            text(
+                "SELECT tablename, policyname, cmd, array_to_string(roles, ',') "
+                "FROM pg_policies WHERE tablename = ANY(:tables) ORDER BY 1, 2"
+            ),
+            {"tables": tables},
+        )
+    ).all()
+    expected_policies = [
+        (table, f"{table}_tenant_{command.lower()}", command, "revnex_app")
+        for table, commands in (
+            ("company_priorities", ("DELETE", "INSERT", "SELECT", "UPDATE")),
+            ("opportunity_priorities", ("DELETE", "INSERT", "SELECT", "UPDATE")),
+            ("priority_fanout_requests", ("INSERT", "SELECT", "UPDATE")),
+        )
+        for command in commands
+    ]
+    assert [tuple(row) for row in policies] == expected_policies  # no owner policies
+
+
+async def test_migration_0013_adds_no_security_definer_function(runtime: AsyncConnection) -> None:
+    definers = (
+        await runtime.execute(
+            text(
+                "SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+                "WHERE n.nspname = 'public' AND p.prosecdef ORDER BY 1"
+            )
+        )
+    ).scalars()
+    assert list(definers) == [
+        "revnex_engagement_candidates",
+        "revnex_integration_due_work",
+        "revnex_route_salesforce_webhook",
+        "revnex_route_webhook",
+    ]
+    missing = await runtime.scalar(
+        text("SELECT count(*) FROM pg_proc WHERE proname = 'revnex_priority_due_work'")
+    )
+    assert missing == 0
