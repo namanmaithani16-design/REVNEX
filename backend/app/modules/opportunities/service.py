@@ -14,6 +14,7 @@ from app.modules.activities.links import unlink_activities
 from app.modules.audit.service import AuditEventType, record_event
 from app.modules.companies.service import require_company_in_org
 from app.modules.contacts.service import require_contact_in_org
+from app.modules.intelligence import listing
 from app.modules.intelligence.invalidation import (
     OPPORTUNITY_INPUT_FIELDS,
     THRESHOLD_INPUT_FIELDS,
@@ -153,6 +154,10 @@ async def list_opportunities(
         query = query.where(Opportunity.owner_user_id == owner_user_id)
     if integration_connection_id is not None:
         query = query.where(Opportunity.integration_connection_id == integration_connection_id)
+    if sort in listing.PRIORITY_SORTS:
+        listing.require_priority_sort(ctx)  # 403 without companies + opportunities + signals
+        query = listing.order_opportunities(query, sort, datetime.now(UTC))
+        return await repo.paginate(query, paging)
     query = apply_sort(
         query,
         sort,

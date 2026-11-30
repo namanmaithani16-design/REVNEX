@@ -1,15 +1,18 @@
 """/api/v1/opportunities endpoints (organization from the X-Organization-ID header)."""
 
 import uuid
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Response, status
 
 from app.db.session import DbSession
+from app.modules.intelligence import listing
 from app.modules.opportunities import service
 from app.modules.opportunities.models import OpportunitySource, OpportunityStatus
 from app.modules.opportunities.schemas import (
     OpportunityCreate,
+    OpportunityListItem,
     OpportunityRead,
     OpportunitySort,
     OpportunityUpdate,
@@ -50,7 +53,7 @@ async def create_opportunity(
     return OpportunityRead.model_validate(await service.create_opportunity(session, ctx, data))
 
 
-@router.get("", response_model=Page[OpportunityRead], responses=ORG_SCOPED_ERRORS)
+@router.get("", response_model=Page[OpportunityListItem], responses=ORG_SCOPED_ERRORS)
 async def list_opportunities(
     ctx: ReadCtx,
     session: DbSession,
@@ -64,8 +67,14 @@ async def list_opportunities(
     integration_connection_id: Annotated[
         uuid.UUID | None, Query(description="Opportunities imported by this CRM connection")
     ] = None,
-    sort: OpportunitySort = "-created_at",
-) -> Page[OpportunityRead]:
+    sort: Annotated[
+        OpportunitySort,
+        Query(
+            description="priority / -priority: the STORED priority ranking (needs read access "
+            "to companies, opportunities and signals); unranked opportunities come last."
+        ),
+    ] = "-created_at",
+) -> Page[OpportunityListItem]:
     items, total = await service.list_opportunities(
         session,
         ctx,
@@ -79,8 +88,15 @@ async def list_opportunities(
         integration_connection_id=integration_connection_id,
         sort=sort,
     )
+    page_items = [OpportunityListItem.model_validate(item) for item in items]
+    if listing.can_read_priority(ctx):  # otherwise priority stays null
+        stored = await listing.opportunity_priorities(
+            session, ctx.organization_id, items, datetime.now(UTC)
+        )
+        for page_item in page_items:
+            page_item.priority = stored[page_item.id]
     return Page(
-        items=[OpportunityRead.model_validate(item) for item in items],
+        items=page_items,
         total=total,
         page=paging.page,
         page_size=paging.page_size,

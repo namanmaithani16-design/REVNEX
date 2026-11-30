@@ -5,9 +5,11 @@ The priority worker keeps the **stored** priority-v1 results (`company_prioritie
 background worker process (`python -m app.worker`) as one extra task. **It is off by
 default** (`PRIORITY_WORKER_ENABLED=false`).
 
-> Stored priorities are not shown anywhere yet. No API may read them before Sprint
-> 4E-3b.3 makes every source-data write path mark the affected rows dirty; until then
-> a "current" row could be up to 24 hours behind a change.
+> Since Sprint 4E-3b.3 every source-data write marks the affected rows dirty in the
+> same transaction, and the company / opportunity list endpoints show the stored
+> result (`priority` per item, `sort=priority`) with its `freshness`. Only `current`
+> is up to date; `dirty` / `expired` show the last values; `pending`, `missing` and
+> `outdated_model` show none. Without the worker running, nothing becomes current.
 
 ## 1. What it does
 

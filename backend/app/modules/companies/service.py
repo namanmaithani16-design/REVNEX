@@ -3,6 +3,7 @@ which is bound to the caller's organization."""
 
 import uuid
 from collections.abc import Sequence
+from datetime import UTC, datetime
 
 from sqlalchemy import func, or_, update
 from sqlalchemy.exc import IntegrityError
@@ -15,6 +16,7 @@ from app.modules.audit.service import AuditEventType, record_event
 from app.modules.companies.models import Company, CompanyLifecycleStage
 from app.modules.companies.schemas import CompanyCreate, CompanySort, CompanyUpdate
 from app.modules.contacts.models import Contact
+from app.modules.intelligence import listing
 from app.modules.intelligence.invalidation import (
     COMPANY_INPUT_FIELDS,
     PriorityInvalidation,
@@ -146,12 +148,20 @@ async def list_companies(
         query = query.where(Company.lifecycle_stage == lifecycle_stage.value)
     if owner_user_id is not None:
         query = query.where(Company.owner_user_id == owner_user_id)
-    query = apply_sort(
-        query,
-        sort,
-        {"name": Company.name, "created_at": Company.created_at, "updated_at": Company.updated_at},
-        Company.id,
-    )
+    if sort in listing.PRIORITY_SORTS:
+        listing.require_priority_sort(ctx)  # 403 without companies + opportunities + signals
+        query = listing.order_companies(query, sort, datetime.now(UTC))
+    else:
+        query = apply_sort(
+            query,
+            sort,
+            {
+                "name": Company.name,
+                "created_at": Company.created_at,
+                "updated_at": Company.updated_at,
+            },
+            Company.id,
+        )
     return await repo.paginate(query, paging)
 
 

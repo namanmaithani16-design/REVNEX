@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, model_validator
 
+from app.modules.intelligence.schemas import StoredOpportunityPriorityRead
 from app.modules.opportunities.models import OpportunitySource, OpportunityStatus
 from app.schemas.common import ReadModel, Text100, Text10000
 
@@ -137,4 +138,14 @@ OpportunitySort = Literal[
     "-expected_close_date",
     "amount",
     "-amount",
+    "priority",  # stored priority ranking (Sprint 4E-3b.3); -priority reverses it
+    "-priority",
 ]
+
+
+class OpportunityListItem(OpportunityRead):
+    """A list item plus its STORED priority (Sprint 4E-3b.3): null for closed
+    opportunities and for callers who may not read companies, opportunities
+    and signals; check ``priority.freshness`` before trusting it."""
+
+    priority: StoredOpportunityPriorityRead | None = None

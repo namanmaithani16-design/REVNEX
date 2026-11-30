@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
 
 from app.modules.companies.models import CompanyLifecycleStage
+from app.modules.intelligence.schemas import StoredCompanyPriorityRead
 from app.schemas.common import (
     OptionalCountry,
     OptionalDomain,
@@ -99,4 +100,21 @@ class CompanyRead(ReadModel):
     updated_at: datetime
 
 
-CompanySort = Literal["name", "-name", "created_at", "-created_at", "updated_at", "-updated_at"]
+class CompanyListItem(CompanyRead):
+    """A list item: the company plus its STORED priority (Sprint 4E-3b.3).
+    ``priority`` is null unless the caller may read companies, opportunities
+    and signals; check ``priority.freshness`` before trusting it."""
+
+    priority: StoredCompanyPriorityRead | None = None
+
+
+CompanySort = Literal[
+    "name",
+    "-name",
+    "created_at",
+    "-created_at",
+    "updated_at",
+    "-updated_at",
+    "priority",  # stored priority ranking (Sprint 4E-3b.3); -priority reverses it
+    "-priority",
+]

@@ -159,6 +159,35 @@ _BACKOFF_INTERVAL: ColumnElement[Any] = literal_column(
 _ERROR_CODE = re.compile(r"[a-z_]{1,60}")
 
 
+# The stored ranking, column by column: exactly ``rules.company_sort_key`` /
+# ``rules.opportunity_sort_key`` (pinned by test_stored_order_equals_the_rules_order).
+COMPANY_RANK_ORDER = (
+    "tier_rank",
+    "urgency_rank",
+    "importance_rank",
+    "confidence_rank",
+    "engagement_rank",
+    "score_missing",
+    "neg_score",
+    "latest_fact_missing",
+    "latest_fact_key",
+    "name_casefold",
+    "company_id",
+)
+OPPORTUNITY_RANK_ORDER = (
+    "tier_rank",
+    "urgency_rank",
+    "neg_days_overdue",
+    "close_missing",
+    "close_key",
+    "prob_missing",
+    "neg_probability",
+    "importance_rank",
+    "name_casefold",
+    "opportunity_id",
+)
+
+
 class Freshness(StrEnum):
     PENDING = "pending"
     OUTDATED_MODEL = "outdated_model"

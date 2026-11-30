@@ -1,6 +1,7 @@
 """/api/v1/companies endpoints (organization from the X-Organization-ID header)."""
 
 import uuid
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Response, status
@@ -8,7 +9,14 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from app.db.session import DbSession
 from app.modules.companies import service
 from app.modules.companies.models import CompanyLifecycleStage
-from app.modules.companies.schemas import CompanyCreate, CompanyRead, CompanySort, CompanyUpdate
+from app.modules.companies.schemas import (
+    CompanyCreate,
+    CompanyListItem,
+    CompanyRead,
+    CompanySort,
+    CompanyUpdate,
+)
+from app.modules.intelligence import listing
 from app.modules.organizations.dependencies import OrganizationContext, require_permission
 from app.modules.organizations.permissions import Permission
 from app.schemas.common import ORG_SCOPED_ERRORS, Page, PageParams, page_params
@@ -33,7 +41,7 @@ async def create_company(data: CompanyCreate, ctx: CreateCtx, session: DbSession
     return CompanyRead.model_validate(await service.create_company(session, ctx, data))
 
 
-@router.get("", response_model=Page[CompanyRead], responses=ERRORS)
+@router.get("", response_model=Page[CompanyListItem], responses=ERRORS)
 async def list_companies(
     ctx: ReadCtx,
     session: DbSession,
@@ -43,8 +51,14 @@ async def list_companies(
     country: Annotated[str | None, Query(min_length=2, max_length=2)] = None,
     lifecycle_stage: CompanyLifecycleStage | None = None,
     owner_user_id: uuid.UUID | None = None,
-    sort: CompanySort = "name",
-) -> Page[CompanyRead]:
+    sort: Annotated[
+        CompanySort,
+        Query(
+            description="priority / -priority: the STORED priority ranking (needs read access "
+            "to companies, opportunities and signals); unranked companies come last."
+        ),
+    ] = "name",
+) -> Page[CompanyListItem]:
     items, total = await service.list_companies(
         session,
         ctx,
@@ -56,8 +70,15 @@ async def list_companies(
         owner_user_id=owner_user_id,
         sort=sort,
     )
+    page_items = [CompanyListItem.model_validate(c) for c in items]
+    if listing.can_read_priority(ctx):  # otherwise priority stays null
+        stored = await listing.company_priorities(
+            session, ctx.organization_id, [c.id for c in page_items], datetime.now(UTC)
+        )
+        for item in page_items:
+            item.priority = stored[item.id]
     return Page(
-        items=[CompanyRead.model_validate(c) for c in items],
+        items=page_items,
         total=total,
         page=paging.page,
         page_size=paging.page_size,

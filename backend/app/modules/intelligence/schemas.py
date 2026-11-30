@@ -8,6 +8,7 @@ informational only (``suggestion_only`` is always true).
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -238,3 +239,38 @@ def company_read(
             for o in rules.rank_opportunities(opportunities, include_none=True)
         ],
     )
+
+
+# --- stored priorities in list endpoints (Sprint 4E-3b.3, Phase B) -----------------------------
+
+PriorityFreshness = Literal["current", "dirty", "expired", "pending", "outdated_model", "missing"]
+
+
+class StoredPriorityRead(BaseModel):
+    """The STORED priority-v1 result of a list item (computed by the worker).
+
+    Only ``freshness == "current"`` is up to date. ``dirty`` / ``expired``
+    carry the LAST stored metrics (an input changed / the result's validity
+    ended; a recompute is pending). ``pending`` (never computed), ``missing``
+    (no stored row yet) and ``outdated_model`` (computed by another model
+    version) carry NO metrics."""
+
+    freshness: PriorityFreshness
+    refresh_failing: bool = Field(
+        description="The last recompute attempts failed; retries continue with back-off."
+    )
+    evaluated_at: datetime | None = None
+    valid_until: datetime | None = None
+    tier: str | None = None
+    urgency: str | None = None
+    importance: str | None = None
+    confidence: str | None = None
+
+
+class StoredCompanyPriorityRead(StoredPriorityRead):
+    engagement_level: str | None = None
+    engagement_score: int | None = None
+
+
+class StoredOpportunityPriorityRead(StoredPriorityRead):
+    pass
