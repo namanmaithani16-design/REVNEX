@@ -24,6 +24,11 @@ from app.modules.audit.service import AuditEventType, record_event
 from app.modules.companies.service import require_company_in_org
 from app.modules.contacts.service import require_contact_in_org
 from app.modules.engagement.service import refresh_companies
+from app.modules.intelligence.invalidation import (
+    ACTIVITY_INPUT_FIELDS,
+    PriorityInvalidation,
+    touches,
+)
 from app.modules.leads.models import Lead
 from app.modules.opportunities.models import Opportunity
 from app.modules.organizations.dependencies import OrganizationContext
@@ -173,6 +178,13 @@ async def create_activity(
     await detect_company_signals(
         session, ctx.organization_id, [activity.company_id], actor_user_id=ctx.user_id
     )
+    # Stored priorities (Sprint 4E-3b.3), the last step before the commit.
+    await (
+        PriorityInvalidation(ctx.organization_id)
+        .companies(activity.company_id)
+        .opportunities(activity.opportunity_id)
+        .apply(session)
+    )
     await session.commit()
     return activity
 
@@ -274,6 +286,7 @@ async def update_activity(
         await check_record_owner(session, ctx, changes["owner_user_id"])
     changed = [key for key, value in changes.items() if getattr(activity, key) != value]
     company_before = activity.company_id
+    opportunity_before = activity.opportunity_id
     for key in changed:
         setattr(activity, key, changes[key])
     if changed:
@@ -296,6 +309,13 @@ async def update_activity(
             [company_before, activity.company_id],
             actor_user_id=ctx.user_id,
         )
+        if touches(changed, ACTIVITY_INPUT_FIELDS):
+            await (
+                PriorityInvalidation(ctx.organization_id)
+                .companies(company_before, activity.company_id)
+                .opportunities(opportunity_before, activity.opportunity_id)
+                .apply(session)
+            )
     await session.commit()
     return activity
 
@@ -317,10 +337,17 @@ async def delete_activity(
         metadata={"activity_type": activity.activity_type, "source": activity.source},
     )
     company_id = activity.company_id
+    opportunity_id = activity.opportunity_id
     await session.delete(activity)
     await session.flush()
     await refresh_companies(session, ctx.organization_id, [company_id])
     await detect_company_signals(
         session, ctx.organization_id, [company_id], actor_user_id=ctx.user_id
+    )
+    await (
+        PriorityInvalidation(ctx.organization_id)
+        .companies(company_id)
+        .opportunities(opportunity_id)
+        .apply(session)
     )
     await session.commit()

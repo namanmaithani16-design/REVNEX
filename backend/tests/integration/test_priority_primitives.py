@@ -27,6 +27,7 @@ from tests.integration.test_intelligence_store import (
     C,
     O,
     _background,
+    _forget,
     _load_result,
     _persist_all,
     _pid_slot,
@@ -362,6 +363,7 @@ async def test_ensure_pending_companies_creates_only_missing_rows(
     new = uuid.UUID(await _post(ada, "/api/v1/companies", {"name": "Newcomer"}))
     bob: Actor = await register("bob")
     foreign = uuid.UUID(await _post(bob, "/api/v1/companies", {"name": "Bob Co"}))
+    await _forget(app_database, org, companies=[new])  # created before invalidation existed
     acme_before = await _row(app_database, org, C, acme)
     async with _tenant(app_database, str(org)) as session:
         created = await store.ensure_pending_companies(
@@ -393,6 +395,7 @@ async def test_ensure_pending_orphans_creates_only_open_orphans(
     grouped = uuid.UUID(
         await _post(ada, "/api/v1/opportunities", {"name": "Acme deal", "company_id": str(acme)})
     )
+    await _forget(app_database, org, opportunities=[open_orphan])
     orphan_before = await _row(app_database, org, O, orphan)
     async with _tenant(app_database, str(org)) as session:
         created = await store.ensure_pending_orphans(
@@ -422,6 +425,7 @@ async def test_ensure_pending_creates_several_rows_in_one_call(
         uuid.UUID(await _post(ada, "/api/v1/opportunities", {"name": f"Batch deal {i}"}))
         for i in range(3)
     ]
+    await _forget(app_database, org, companies=companies, opportunities=orphans)
     async with _tenant(app_database, str(org)) as session:
         assert await store.ensure_pending_companies(session, org, companies) == sorted(
             companies, key=str
@@ -616,6 +620,7 @@ async def test_record_failure_without_a_row_inserts_a_pending_row_carrying_the_f
     grouped = uuid.UUID(
         await _post(ada, "/api/v1/opportunities", {"name": "Grouped", "company_id": str(acme)})
     )
+    await _forget(app_database, org, companies=[company], opportunities=[orphan])
     now = datetime.now(UTC)
 
     async def record(entity: Any, entity_id: uuid.UUID) -> bool:
@@ -688,6 +693,7 @@ async def test_record_failure_and_discovery_agree_on_every_state(
     org = uuid.UUID(stored["org"])
     acme, pending, orphan = _ids(stored, "Acme", "pending", "orphan")
     new_orphan = uuid.UUID(await _post(ada, "/api/v1/opportunities", {"name": "Pending orphan"}))
+    await _forget(app_database, org, opportunities=[new_orphan])
     async with _tenant(app_database, str(org)) as session:
         assert await store.ensure_pending_orphans(session, org, [new_orphan]) == [new_orphan]
         await session.commit()

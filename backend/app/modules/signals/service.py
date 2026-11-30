@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AppError, NotFoundError
 from app.modules.audit.service import AuditEventType, record_event
 from app.modules.companies.models import Company
+from app.modules.intelligence.invalidation import PriorityInvalidation
 from app.modules.opportunities.models import Opportunity
 from app.modules.organizations.dependencies import OrganizationContext
 from app.modules.organizations.permissions import Permission
@@ -235,6 +236,20 @@ def _audit(
     )
 
 
+async def _invalidate(
+    session: AsyncSession, ctx: OrganizationContext, signal: BuyingSignal
+) -> None:
+    """Stored priorities (Sprint 4E-3b.3): the signal's company (its group
+    includes the linked opportunity) and, when that opportunity is an orphan,
+    its orphan row. The last step before the commit."""
+    await (
+        PriorityInvalidation(ctx.organization_id)
+        .companies(signal.company_id)
+        .opportunities(signal.opportunity_id)
+        .apply(session)
+    )
+
+
 async def create_signal(
     session: AsyncSession, ctx: OrganizationContext, company_id: uuid.UUID, data: SignalCreate
 ) -> SignalRead:
@@ -299,6 +314,8 @@ async def create_signal(
         has_evidence_url=signal.evidence_url is not None,
         has_opportunity=signal.opportunity_id is not None,
     )
+    await session.flush()
+    await _invalidate(session, ctx, signal)
     await session.commit()
     return await get_signal(session, ctx.organization_id, signal.id)
 
@@ -417,6 +434,8 @@ async def change_status(
         from_status=current,
         to_status=new_status.value,
     )
+    await session.flush()  # the lifecycle change first (business locks)
+    await _invalidate(session, ctx, signal)
     await session.commit()
     return await get_signal(session, ctx.organization_id, signal_id)
 

@@ -15,6 +15,11 @@ from app.modules.audit.service import AuditEventType, record_event
 from app.modules.companies.models import Company, CompanyLifecycleStage
 from app.modules.companies.schemas import CompanyCreate, CompanySort, CompanyUpdate
 from app.modules.contacts.models import Contact
+from app.modules.intelligence.invalidation import (
+    COMPANY_INPUT_FIELDS,
+    PriorityInvalidation,
+    touches,
+)
 from app.modules.leads.models import Lead
 from app.modules.opportunities.models import Opportunity
 from app.modules.organizations.dependencies import OrganizationContext
@@ -106,6 +111,8 @@ async def create_company(
     session: AsyncSession, ctx: OrganizationContext, data: CompanyCreate
 ) -> Company:
     company = await add_company(session, ctx, data)
+    # Stored priority (Sprint 4E-3b.3): a pending row, computed by the worker.
+    await PriorityInvalidation(ctx.organization_id).companies(company.id).apply(session)
     await session.commit()
     return company
 
@@ -177,6 +184,8 @@ async def update_company(
             resource_id=company.id,
             metadata={"changed_fields": sorted(changed)},
         )
+        if touches(changed, COMPANY_INPUT_FIELDS):
+            await PriorityInvalidation(ctx.organization_id).companies(company.id).apply(session)
     await session.commit()
     return company
 
@@ -196,15 +205,30 @@ async def delete_company(
         (Lead, "leads_unlinked"),
         (Opportunity, "opportunities_unlinked"),
     )
+    released: list[uuid.UUID] = []
     for model, label in linked_models:
-        result = await session.execute(
-            update(model)
-            .where(model.organization_id == ctx.organization_id, model.company_id == company.id)
-            .values(company_id=None)
+        ids = list(
+            await session.scalars(
+                update(model)
+                .where(model.organization_id == ctx.organization_id, model.company_id == company.id)
+                .values(company_id=None)
+                .returning(model.id)
+            )
         )
-        unlinked[label] = result.rowcount  # type: ignore[attr-defined]
+        unlinked[label] = len(ids)
+        if model is Opportunity:
+            released = ids
     unlinked["activities_unlinked"] = await unlink_activities(
         session, ctx.organization_id, "company_id", company.id
+    )
+    # Stored priorities (Sprint 4E-3b.3), BEFORE the deletion: the company's row
+    # is locked (it is then removed by the cascade) and its former group rows
+    # become dirty ORPHAN rows (no longer attached, so the cascade keeps them).
+    await (
+        PriorityInvalidation(ctx.organization_id)
+        .companies(company.id)
+        .opportunities(*released)
+        .mark(session)
     )
     record_event(
         session,

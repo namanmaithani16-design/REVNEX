@@ -24,6 +24,7 @@ from app.modules.contacts.service import (
     require_contact_in_org,
 )
 from app.modules.engagement.service import refresh_companies
+from app.modules.intelligence.invalidation import PriorityInvalidation
 from app.modules.leads.models import Lead, LeadRating, LeadSource, LeadStatus
 from app.modules.leads.schemas import LeadConvertRequest, LeadCreate, LeadSort, LeadUpdate
 from app.modules.organizations.dependencies import OrganizationContext
@@ -289,6 +290,10 @@ async def convert_lead(
             "activities_linked": carried,
         },
     )
+    if lead.company_id is not None and (created_company or carried):
+        # Stored priorities (Sprint 4E-3b.3): a new company (pending row) or
+        # one that gained activities; the last step before the commit.
+        await PriorityInvalidation(ctx.organization_id).companies(lead.company_id).apply(session)
     await session.commit()
     return lead, contact, company, created_contact, created_company
 

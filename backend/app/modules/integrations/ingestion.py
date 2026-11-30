@@ -60,6 +60,7 @@ from app.modules.integrations.models import (
     SyncObjectType,
 )
 from app.modules.integrations.providers.base import ExternalRecord, parse_timestamp
+from app.modules.intelligence.invalidation import PriorityInvalidation
 from app.modules.leads.models import Lead, LeadSource, LeadStatus
 from app.modules.leads.schemas import LeadCreate
 from app.modules.opportunities.models import Opportunity, OpportunityStatus
@@ -246,8 +247,21 @@ class IngestionEngine:
         self.organization_id = connection.organization_id
         self.stats = stats
         self.actor_user_id = actor_user_id
+        # Stored priorities (Sprint 4E-3b.3): collected per record, marked ONCE
+        # by ``invalidate_priorities`` just before the batch commit - never
+        # inside a record's savepoint, so no priority row lock is ever held
+        # while a later record takes business-row locks (lock order).
+        self.priorities = PriorityInvalidation(self.organization_id)
 
     # --- public ------------------------------------------------------------------------
+
+    async def invalidate_priorities(self) -> None:
+        """Mark everything this batch changed. Call it right before the commit.
+        Records whose savepoint rolled back may be included: marking an
+        unchanged row only costs a recompute, and records that no longer
+        exist are skipped."""
+        if self.priorities.pending:
+            await self.priorities.apply(self.session)
 
     async def ingest(self, record: ExternalRecord) -> Outcome:
         """Apply one record. Never raises for bad data: the outcome is counted."""
@@ -398,6 +412,8 @@ class IngestionEngine:
             mapping.external_updated_at = record.updated_at
             mapping.last_synced_at = datetime.now(UTC)
             await self.session.flush()
+            if outcome is Outcome.UPDATED:
+                self._company_changed(object_type, target.id)
             return outcome
 
         duplicate = await self._find_duplicate(object_type, managed)
@@ -411,6 +427,7 @@ class IngestionEngine:
             self._add_mapping(record, object_type, duplicate.id, synced)
             self.stats.linked_existing += 1
             await self.session.flush()
+            self._company_changed(object_type, duplicate.id)
             return Outcome.UPDATED
 
         create_values = {k: v for k, v in managed.items() if v is not None}
@@ -427,7 +444,12 @@ class IngestionEngine:
             {k: _json_value(v) for k, v in managed.items() if v is not None},
         )
         await self.session.flush()
+        self._company_changed(object_type, new.id)
         return Outcome.CREATED
+
+    def _company_changed(self, object_type: SyncObjectType, internal_id: uuid.UUID) -> None:
+        if object_type is SyncObjectType.COMPANY:
+            self.priorities.companies(internal_id)
 
     def _merge(
         self,
@@ -519,6 +541,7 @@ class IngestionEngine:
                 incoming["status"] = OpportunityStatus.OPEN.value
                 incoming["actual_close_date"] = None
             values = {key: value for key, value in incoming.items() if value is not None}
+            await self.priorities.watch_currencies(self.session, values.get("currency"))
             opportunity = Opportunity(
                 **values,
                 organization_id=self.organization_id,
@@ -548,6 +571,7 @@ class IngestionEngine:
                 change=None,
                 actor_user_id=self.actor_user_id,
             )
+            self.priorities.opportunities(opportunity.id)
             return Outcome.CREATED
 
         if mapping.internal_record_type != InternalRecordType.OPPORTUNITY.value:
@@ -584,6 +608,11 @@ class IngestionEngine:
             self.stats.note("stale_update", record.external_id)
             return Outcome.UNCHANGED
         before = opportunity_state(target)
+        company_before = target.company_id
+        # Thresholds BEFORE the merge (old and possibly new currency).
+        await self.priorities.watch_currencies(
+            self.session, target.currency, incoming.get("currency")
+        )
         outcome = self._merge_groups(target, mapping, incoming)
         if outcome is Outcome.UPDATED:
             target.change_revision += 1
@@ -618,6 +647,7 @@ class IngestionEngine:
             )
             for reason in skipped:
                 self.stats.note(f"signal_skipped:{reason.value}", record.external_id)
+            self.priorities.companies(company_before).opportunities(target.id)
         return outcome
 
     def _external_created_at(self, record: ExternalRecord) -> datetime | None:

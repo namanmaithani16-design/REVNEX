@@ -34,6 +34,7 @@ from app.modules.companies.models import Company
 from app.modules.contacts.models import Contact
 from app.modules.identity.dependencies import CurrentAuth
 from app.modules.identity.models import User
+from app.modules.intelligence.invalidation import PriorityInvalidation
 from app.modules.leads.models import Lead
 from app.modules.opportunities.models import Opportunity
 from app.modules.organizations.dependencies import OrganizationContext
@@ -431,15 +432,27 @@ async def remove_membership(
         Opportunity,
         Activity,
     )
+    # Stored priorities (Sprint 4E-3b.3): the owner is a company / opportunity
+    # priority input, so the unassigned ones are marked (after every update).
+    invalidation = PriorityInvalidation(ctx.organization_id)
     for model in owned_models:
-        await session.execute(
-            update(model)
-            .where(
-                model.organization_id == ctx.organization_id,
-                model.owner_user_id == membership.user_id,
+        ids = list(
+            await session.scalars(
+                update(model)
+                .where(
+                    model.organization_id == ctx.organization_id,
+                    model.owner_user_id == membership.user_id,
+                )
+                .values(owner_user_id=None)
+                .returning(model.id)
             )
-            .values(owner_user_id=None)
         )
+        if model is Company:
+            invalidation.companies(*ids)
+        elif model is Opportunity:
+            invalidation.opportunities(*ids)
+    if invalidation.pending:
+        await invalidation.apply(session)
     record_event(
         session,
         AuditEventType.MEMBER_REMOVED,

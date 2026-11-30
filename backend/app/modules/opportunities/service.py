@@ -14,6 +14,12 @@ from app.modules.activities.links import unlink_activities
 from app.modules.audit.service import AuditEventType, record_event
 from app.modules.companies.service import require_company_in_org
 from app.modules.contacts.service import require_contact_in_org
+from app.modules.intelligence.invalidation import (
+    OPPORTUNITY_INPUT_FIELDS,
+    THRESHOLD_INPUT_FIELDS,
+    PriorityInvalidation,
+    touches,
+)
 from app.modules.opportunities.models import Opportunity, OpportunitySource, OpportunityStatus
 from app.modules.opportunities.schemas import (
     OpportunityCreate,
@@ -78,6 +84,9 @@ async def create_opportunity(
     values = data.model_dump(exclude={"owner_user_id"})
     if values["status"] != OpportunityStatus.OPEN and values["actual_close_date"] is None:
         values["actual_close_date"] = _today().date()  # closed now
+    # Stored priorities (Sprint 4E-3b.3): thresholds BEFORE the new opportunity.
+    invalidation = PriorityInvalidation(ctx.organization_id)
+    await invalidation.watch_currencies(session, values.get("currency"))
     opportunity = OpportunityRepository(session, ctx.organization_id).add(
         Opportunity(
             **values,
@@ -100,6 +109,7 @@ async def create_opportunity(
     await detect_opportunity_signals(
         session, opportunity, before=None, change=None, actor_user_id=ctx.user_id
     )
+    await invalidation.opportunities(opportunity.id).apply(session)  # last step
     await session.commit()
     return opportunity
 
@@ -202,6 +212,16 @@ async def update_opportunity(
 
     changed = [key for key, value in changes.items() if getattr(opportunity, key) != value]
     before = opportunity_state(opportunity)
+    # Stored priorities (Sprint 4E-3b.3): the previous company too (a move
+    # changes both groups) and, BEFORE the change, the thresholds of the old
+    # and the new currency.
+    invalidation = PriorityInvalidation(ctx.organization_id)
+    if touches(changed, OPPORTUNITY_INPUT_FIELDS):
+        invalidation.companies(opportunity.company_id).opportunities(opportunity.id)
+    if touches(changed, THRESHOLD_INPUT_FIELDS):
+        await invalidation.watch_currencies(
+            session, opportunity.currency, changes.get("currency", opportunity.currency)
+        )
     for key in changed:
         setattr(opportunity, key, changes[key])
     if changed:
@@ -227,6 +247,8 @@ async def update_opportunity(
             change=ChangeRef(via="manual", at=_today(), revision=opportunity.change_revision),
             actor_user_id=ctx.user_id,
         )
+        if invalidation.pending:
+            await invalidation.apply(session)  # last step before the commit
     await session.commit()
     return opportunity
 
@@ -261,5 +283,13 @@ async def delete_opportunity(
             "signals_unlinked": signals,
         },
     )
+    # Stored priorities (Sprint 4E-3b.3): mark BEFORE the deletion (its own
+    # priority row is then removed by the cascade, already locked in order),
+    # thresholds compared after it.
+    invalidation = PriorityInvalidation(ctx.organization_id).companies(opportunity.company_id)
+    await invalidation.watch_currencies(session, opportunity.currency)
+    await invalidation.mark(session)
     await session.delete(opportunity)
+    await session.flush()
+    await invalidation.request_fanouts(session)
     await session.commit()

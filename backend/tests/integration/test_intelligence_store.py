@@ -107,6 +107,22 @@ async def _tenant(database: Database, organization_id: str) -> AsyncIterator[Asy
         yield session
 
 
+async def _forget(
+    database: Database,
+    organization_id: uuid.UUID,
+    *,
+    companies: list[uuid.UUID] = [],  # noqa: B006 - never mutated
+    opportunities: list[uuid.UUID] = [],  # noqa: B006
+) -> None:
+    """Remove the priority rows the API's write paths created (Sprint
+    4E-3b.3): simulates data from before invalidation existed, which has NO
+    row (the worker's missing-row stage creates them)."""
+    async with _tenant(database, str(organization_id)) as session:
+        await session.execute(C.delete().where(C.c.company_id.in_(companies)))
+        await session.execute(O.delete().where(O.c.opportunity_id.in_(opportunities)))
+        await session.commit()
+
+
 async def _persist_all(
     session: AsyncSession, organization_id: uuid.UUID, now: datetime
 ) -> tuple[list[rules.CompanyPriority], list[rules.OpportunityPriority]]:
@@ -231,6 +247,14 @@ async def test_stored_order_equals_the_rules_order(ada: Actor, app_database: Dat
                 .order_by(*(O.c[name] for name in OPPORTUNITY_ORDER))
             )
         )
+        # The SAME (uncommitted) transaction: every row is computed here.
+        folded = list(
+            await session.scalars(
+                select(C.c.name_casefold)
+                .where(C.c.organization_id == org)
+                .order_by(C.c.name_casefold)
+            )
+        )
     assert {c.tier for c in companies} >= {"none"} and len({c.tier for c in companies}) >= 2
     assert stored_companies == [
         c.company_id for c in rules.rank_companies(companies, include_none=True)
@@ -239,15 +263,8 @@ async def test_stored_order_equals_the_rules_order(ada: Actor, app_database: Dat
         o.opportunity_id for o in rules.rank_opportunities(opportunities, include_none=True)
     ]
     # The "C" collation orders the case-folded Unicode names exactly as Python does.
-    async with _tenant(app_database, str(org)) as session:
-        folded = list(
-            await session.scalars(
-                select(C.c.name_casefold)
-                .where(C.c.organization_id == org)
-                .order_by(C.c.name_casefold)
-            )
-        )
-    assert folded == sorted(folded)
+    assert len(folded) == len(companies) and None not in folded
+    assert folded == sorted(folded)  # type: ignore[type-var]
 
 
 # --- CHECK constraints -------------------------------------------------------------------------

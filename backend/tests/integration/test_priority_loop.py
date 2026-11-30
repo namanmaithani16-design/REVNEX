@@ -33,6 +33,7 @@ from tests.integration.test_intelligence_store import (
     WAIT_TIMEOUT,
     C,
     O,
+    _forget,
     _persist_all,
     _post,
     _seed,
@@ -138,6 +139,8 @@ async def test_one_cycle_creates_missing_rows_and_makes_everything_current(
     [acme] = _ids(stored, "Acme")
     rowless = uuid.UUID(await _post(ada, "/api/v1/companies", {"name": "Rowless"}))
     orphan = uuid.UUID(await _post(ada, "/api/v1/opportunities", {"name": "Rowless orphan"}))
+    # Data from before invalidation existed (Sprint 4E-3b.3) has no row.
+    await _forget(app_database, org, companies=[rowless], opportunities=[orphan])
     await _mark(app_database, org, [acme])
 
     report = await _loop(worker_database).run_cycle()

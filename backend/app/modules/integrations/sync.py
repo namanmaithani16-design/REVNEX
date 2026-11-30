@@ -397,6 +397,8 @@ async def _execute(
                         newest_seen is None or record.updated_at > newest_seen
                     ):
                         newest_seen = record.updated_at
+                # Stored priorities (Sprint 4E-3b.3): once per page, last.
+                await engine.invalidate_priorities()
                 _copy_stats(job, stats)
                 job.heartbeat_at = datetime.now(UTC)
                 await session.commit()
