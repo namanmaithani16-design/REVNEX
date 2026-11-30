@@ -106,6 +106,7 @@ Containers do **not** read `DATABASE_URL`/`REDIS_URL` from `.env`. `infrastructu
 | `DATABASE_URL` | *(required)* | The API's **runtime** login: `postgresql+asyncpg://revnex_app:<app password>@127.0.0.1:5433/revnex`. A privileged role is refused |
 | `MIGRATION_DATABASE_URL` | *(required for migrations)* | The database **owner**: `postgresql+asyncpg://revnex:<password>@127.0.0.1:5433/revnex`. Used only by `alembic` and `python -m app.db.provision` |
 | `WORKER_DATABASE_URL` | *(required for the worker)* | The worker's own login: `postgresql+asyncpg://revnex_worker:<worker password>@127.0.0.1:5433/revnex`. Same host, port and database as `DATABASE_URL`; the API never reads it |
+| `PRIORITY_WORKER_ENABLED` | `false` | Runs the priority worker inside `python -m app.worker`. Enable only after the rollout checklist in [priority-worker.md](priority-worker.md); the other `PRIORITY_*` settings are documented there |
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | Connection pool sizing |
 | `DATABASE_CONNECT_TIMEOUT_SECONDS` | `5` | Give up connecting after this long |
 | `DATABASE_ECHO` | `false` | Log all SQL (never in production; enforced) |

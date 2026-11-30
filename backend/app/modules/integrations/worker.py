@@ -44,6 +44,7 @@ from app.modules.integrations.models import (
 from app.modules.integrations.queue import WorkKind, WorkMessage, WorkQueue
 from app.modules.integrations.sync import recover_stale_job, run_sync_job
 from app.modules.integrations.webhooks import process_webhook_event
+from app.modules.intelligence.loop import PriorityLoop
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,7 @@ class IntegrationWorker:
         *,
         worker_id: str | None = None,
         concurrency: int = 2,
+        priority: PriorityLoop | None = None,
     ) -> None:
         if runtime.queue is None:
             raise RuntimeError("The integration worker needs Redis (REDIS_URL).")
@@ -73,6 +75,10 @@ class IntegrationWorker:
         self.worker_id = worker_id or default_worker_id()
         self.concurrency = concurrency
         self.settings = runtime.settings
+        # Sprint 4E-3b.2c: the priority loop, only when PRIORITY_WORKER_ENABLED
+        # (built and verified by app/worker.py). Its own task: a slow priority
+        # cycle never delays the integration consumers or the sweeper.
+        self.priority = priority
 
     # --- one unit of work --------------------------------------------------------------
 
@@ -254,6 +260,8 @@ class IntegrationWorker:
             for i in range(self.concurrency)
         ]
         tasks.append(asyncio.create_task(self._sweep(stop), name="sweeper"))
+        if self.priority is not None:
+            tasks.append(asyncio.create_task(self.priority.run(stop), name="priority"))
         await stop.wait()
         logger.info("Integration worker stopping; letting current jobs finish")
         _done, pending = await asyncio.wait(tasks, timeout=shutdown_grace_seconds)

@@ -59,7 +59,29 @@ GLOBAL LOCK ORDER (never take an earlier category after a later one):
 3. ``opportunity_priorities`` rows, ascending opportunity id.
 Every function here follows it; a transaction that marks both companies and
 orphan opportunities must use ``mark_dirty`` (companies first) rather than
-calling ``mark_orphans_dirty`` before company operations.
+calling ``mark_orphans_dirty`` before company operations. Within category 3,
+``write_company_result`` locks EVERY opportunity row it may touch (the new
+group AND the rows currently attached to the company, which the replacement
+may delete) in ONE ascending sequence (``lock_group_rows``, Sprint 4E-3b.2c).
+
+WORKER PRIMITIVES (Sprint 4E-3b.2c, Phase 2b-2a; used by the priority worker
+from Phase 2b-2b). They add no new lock category and change no contract above:
+* ``try_lock_companies``: the category-1 advisory locks WITHOUT waiting
+  (``pg_try_advisory_xact_lock``, ascending); busy companies are skipped.
+* ``lock_and_read_company_revisions`` / ``lock_and_read_orphan_revisions``:
+  ``FOR UPDATE`` in ascending order (categories 2 / 3), returning the last
+  COMMITTED ``dirty_revision`` (the read waits for any uncommitted writer).
+* ``lock_group_rows``: category 3 for a whole multi-company batch, ascending.
+* ``ensure_pending_companies`` / ``ensure_pending_orphans``: create MISSING
+  pending rows only (no revision change, existing rows untouched). The caller
+  commits them in their own short transaction, before risky batch work.
+* ``record_failure``: back-off for an entity whose attempt failed, guarded by
+  the pre-attempt committed revision AND the discovery function's four-part
+  due condition (migration 0014). It NEVER writes ``dirty_revision``,
+  ``computed_revision`` or results, so a newer revision always wins.
+* ``delete_orphan_result``: compare-and-swap delete of an obsolete orphan row.
+* ``record_fanout_failure``: back-off for a fan-out generation, never for a
+  newer one.
 
 The intended use inside a user's write transaction (wired in Sprint 4E-3b.3):
 flush the data changes, ``capture_company_revisions(mark=True)`` (or
@@ -76,13 +98,30 @@ from dataclasses import asdict, dataclass, fields
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
-from sqlalchemy import ColumnElement, Table, and_, case, delete, func, or_, select, text, update
+from sqlalchemy import (
+    ColumnElement,
+    DateTime,
+    Integer,
+    String,
+    Table,
+    and_,
+    case,
+    delete,
+    func,
+    literal,
+    literal_column,
+    or_,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.expression import FromClause
 
+from app.modules.companies.models import Company
 from app.modules.intelligence import rules
 from app.modules.intelligence.models import (
     MAX_VALIDITY_HOURS,
@@ -90,6 +129,7 @@ from app.modules.intelligence.models import (
     OpportunityPriorityRecord,
     PriorityFanoutRequest,
 )
+from app.modules.opportunities.models import Opportunity, OpportunityStatus
 
 MODEL_VERSION = rules.MODEL_VERSION
 SUMMARY_VERSION = 1
@@ -101,6 +141,22 @@ _O: Table = OpportunityPriorityRecord.__table__  # type: ignore[assignment]
 _F: Table = PriorityFanoutRequest.__table__  # type: ignore[assignment]
 _CURRENCY = re.compile(r"[A-Z]{3}")
 _LOCK = text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))")
+_TRY_LOCK = text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))")
+
+# Failure back-off (Sprint 4E-3b.2c): min(60 s * 2**attempts_before, 1 hour).
+BACKOFF_BASE_SECONDS = 60
+BACKOFF_MAX_SECONDS = 3600
+# 60 * 2**6 = 3840 > 3600: a larger exponent changes nothing, and capping it
+# keeps power() far from any floating-point overflow however many attempts.
+_BACKOFF_MAX_EXPONENT = 6
+# The SQL twin of ``failure_backoff`` (constants only, no user input). In an
+# UPDATE, ``failed_attempts`` is the row's value BEFORE the update.
+_BACKOFF_INTERVAL: ColumnElement[Any] = literal_column(
+    f"LEAST({BACKOFF_BASE_SECONDS} * power(2.0, LEAST(failed_attempts, {_BACKOFF_MAX_EXPONENT})), "
+    f"{BACKOFF_MAX_SECONDS}) * interval '1 second'"
+)
+# Stored in ``last_error_code`` (String(60)): a short machine code, never a message.
+_ERROR_CODE = re.compile(r"[a-z_]{1,60}")
 
 
 class Freshness(StrEnum):
@@ -697,6 +753,179 @@ async def read_orphan_revisions(
     return {row[0]: row[1] for row in rows}
 
 
+# --- worker primitives: locks and captures (Sprint 4E-3b.2c, Phase 2b-2a) ------------------------
+
+
+def _priority_lock_key(organization_id: uuid.UUID, company_id: uuid.UUID) -> str:
+    # The SAME key as ``lock_companies``; a test proves the two exclude each other.
+    return f"revnex:priority:{organization_id}:{company_id}"
+
+
+async def try_lock_companies(
+    session: AsyncSession, organization_id: uuid.UUID, company_ids: Iterable[uuid.UUID]
+) -> list[uuid.UUID]:
+    """The category-1 advisory locks of ``lock_companies``, WITHOUT waiting:
+    ``pg_try_advisory_xact_lock`` per company in ascending order. Returns the
+    companies now locked by this transaction (ascending); a company another
+    transaction holds is skipped, never waited for, so this step cannot be
+    part of a deadlock. A lock this transaction already holds is granted
+    again. Locks last until the transaction ends; take them OUTSIDE any
+    savepoint (a savepoint rollback releases locks taken inside it)."""
+    locked: list[uuid.UUID] = []
+    for company_id in _sorted(company_ids):
+        key = _priority_lock_key(organization_id, company_id)
+        if await session.scalar(_TRY_LOCK, {"key": key}):
+            locked.append(company_id)
+    return locked
+
+
+async def lock_and_read_company_revisions(
+    session: AsyncSession, organization_id: uuid.UUID, company_ids: Iterable[uuid.UUID]
+) -> dict[uuid.UUID, int]:
+    """Lock the companies' ``company_priorities`` rows (category 2, ascending,
+    ``FOR UPDATE``) and return their ``dirty_revision``. The lock waits for any
+    uncommitted writer, so the value is the last COMMITTED one, and no mark can
+    commit on these rows until this transaction ends. Companies without a row
+    are absent. Company processing takes the advisory locks (category 1) FIRST."""
+    ids = _sorted(company_ids)
+    if not ids:
+        return {}
+    rows = await session.execute(
+        select(_C.c.company_id, _C.c.dirty_revision)
+        .where(_C.c.organization_id == organization_id, _C.c.company_id.in_(ids))
+        .order_by(_C.c.company_id)
+        .with_for_update()
+    )
+    return {row[0]: row[1] for row in rows}
+
+
+async def lock_and_read_orphan_revisions(
+    session: AsyncSession, organization_id: uuid.UUID, opportunity_ids: Iterable[uuid.UUID]
+) -> dict[uuid.UUID, int]:
+    """As ``lock_and_read_company_revisions`` for ORPHAN rows (``company_id IS
+    NULL``; category 3, ascending). A row that joined a group meanwhile is
+    re-checked after the wait and is absent from the result."""
+    ids = _sorted(opportunity_ids)
+    if not ids:
+        return {}
+    rows = await session.execute(
+        select(_O.c.opportunity_id, _O.c.dirty_revision)
+        .where(
+            _O.c.organization_id == organization_id,
+            _O.c.opportunity_id.in_(ids),
+            _O.c.company_id.is_(None),
+        )
+        .order_by(_O.c.opportunity_id)
+        .with_for_update()
+    )
+    return {row[0]: row[1] for row in rows}
+
+
+async def lock_group_rows(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    *,
+    opportunity_ids: Iterable[uuid.UUID] = (),
+    company_ids: Iterable[uuid.UUID] = (),
+) -> list[uuid.UUID]:
+    """Category 3 for one or several companies in ONE ascending sequence:
+    ``FOR UPDATE`` on every existing ``opportunity_priorities`` row whose
+    opportunity is in ``opportunity_ids`` (the new groups) OR whose
+    ``company_id`` is in ``company_ids`` (the rows a group replacement may
+    delete). Returns the locked opportunity ids (ascending).
+
+    Call it AFTER locking those companies' ``company_priorities`` rows
+    (category 2): only a writer holding a company's row can attach new rows to
+    it, so no row can join the set between this lock and the write."""
+    opportunities, companies = _sorted(opportunity_ids), _sorted(company_ids)
+    if not opportunities and not companies:
+        return []
+    matches: list[ColumnElement[bool]] = []
+    if opportunities:
+        matches.append(_O.c.opportunity_id.in_(opportunities))
+    if companies:
+        matches.append(_O.c.company_id.in_(companies))
+    rows = await session.scalars(
+        select(_O.c.opportunity_id)
+        .where(_O.c.organization_id == organization_id, or_(*matches))
+        .order_by(_O.c.opportunity_id)
+        .with_for_update()
+    )
+    return list(rows)
+
+
+async def ensure_pending_companies(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    company_ids: Iterable[uuid.UUID],
+    *,
+    model_version: str = MODEL_VERSION,
+) -> list[uuid.UUID]:
+    """Create a PENDING row for each listed company of the organization that
+    has none (``INSERT ... SELECT`` from ``companies``, so a deleted or foreign
+    company is skipped; Row-Level Security applies). Existing rows are never
+    touched (no revision change). Returns the companies whose row was created
+    (ascending). Commit it in its OWN short transaction, before batch work."""
+    ids = _sorted(company_ids)
+    if not ids:
+        return []
+    source = (
+        select(
+            func.gen_random_uuid(),
+            Company.organization_id,
+            Company.id,
+            literal(model_version, String),
+        )
+        .where(Company.organization_id == organization_id, Company.id.in_(ids))
+        .order_by(Company.id)
+    )
+    statement = (
+        pg_insert(_C)
+        # ``id`` is selected explicitly: otherwise SQLAlchemy renders the model's
+        # Python default as ONE bound value shared by every inserted row.
+        .from_select(["id", "organization_id", "company_id", "model_version"], source)
+        .on_conflict_do_nothing(index_elements=[_C.c.organization_id, _C.c.company_id])
+        .returning(_C.c.company_id)
+    )
+    return _sorted(row[0] for row in await session.execute(statement))
+
+
+async def ensure_pending_orphans(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    opportunity_ids: Iterable[uuid.UUID],
+    *,
+    model_version: str = MODEL_VERSION,
+) -> list[uuid.UUID]:
+    """As ``ensure_pending_companies`` for OPEN opportunities WITHOUT a company
+    (anything else is skipped: a group row is written with its company)."""
+    ids = _sorted(opportunity_ids)
+    if not ids:
+        return []
+    source = (
+        select(
+            func.gen_random_uuid(),
+            Opportunity.organization_id,
+            Opportunity.id,
+            literal(model_version, String),
+        )
+        .where(
+            Opportunity.organization_id == organization_id,
+            Opportunity.id.in_(ids),
+            Opportunity.company_id.is_(None),
+            Opportunity.status == OpportunityStatus.OPEN.value,
+        )
+        .order_by(Opportunity.id)
+    )
+    statement = (
+        pg_insert(_O)
+        .from_select(["id", "organization_id", "opportunity_id", "model_version"], source)
+        .on_conflict_do_nothing(index_elements=[_O.c.organization_id, _O.c.opportunity_id])
+        .returning(_O.c.opportunity_id)
+    )
+    return _sorted(row[0] for row in await session.execute(statement))
+
+
 def _success_columns(seen_revision: int) -> dict[str, Any]:
     return {
         "computed_revision": seen_revision,
@@ -723,8 +952,10 @@ async def write_company_result(
     ``seen_revision`` must have been captured BEFORE the facts were loaded
     (caller contract, module docstring). ALL input is validated before the
     first statement, so invalid input raises ValueError without writing
-    anything. Lock order: the company row (category 2), then the group's
-    opportunity rows in ascending id order (category 3)."""
+    anything. Lock order: the company row (category 2), then EVERY opportunity
+    row this write may touch - the new group AND the rows currently attached
+    to the company (which the replacement may delete) - in ONE ascending
+    sequence (category 3, ``lock_group_rows``)."""
     if seen_revision < 1:
         raise ValueError("seen_revision must come from mark_companies_dirty / read_*")
     if any(o.company_id != row.company_id for o in opportunities):
@@ -748,13 +979,14 @@ async def write_company_result(
         return False
     group = sorted(opportunities, key=lambda o: str(o.opportunity_id))
     ids = [o.opportunity_id for o in group]
+    # Sprint 4E-3b.2c (Q5): before, only the new group was locked here and the
+    # rows the DELETE below removes were locked afterwards - not one ascending
+    # sequence, so a concurrent ascending locker (mark_orphans_dirty) could
+    # deadlock with it. Now every row either statement touches is locked first.
+    await lock_group_rows(
+        session, organization_id, opportunity_ids=ids, company_ids=[row.company_id]
+    )
     if group:
-        await session.execute(
-            select(_O.c.id)
-            .where(_O.c.organization_id == organization_id, _O.c.opportunity_id.in_(ids))
-            .order_by(_O.c.opportunity_id)
-            .with_for_update()
-        )
         statement = pg_insert(_O).values(
             [
                 {
@@ -824,6 +1056,160 @@ async def write_orphan_result(
     return stored.first() is not None
 
 
+# --- worker primitives: failures and obsolete rows (Sprint 4E-3b.2c, Phase 2b-2a) ----------------
+
+
+def failure_backoff(attempts_before: int) -> timedelta:
+    """The wait after a failure: min(60 s * 2**attempts_before, 1 hour), where
+    ``attempts_before`` is ``failed_attempts`` BEFORE this failure (so the
+    first failure waits 60 s). The SQL in ``record_failure`` /
+    ``record_fanout_failure`` computes the same value (a test compares them)."""
+    if attempts_before < 0:
+        raise ValueError("attempts_before cannot be negative")
+    exponent = min(attempts_before, _BACKOFF_MAX_EXPONENT)
+    return timedelta(seconds=min(BACKOFF_BASE_SECONDS * 2**exponent, BACKOFF_MAX_SECONDS))
+
+
+def _check_error_code(error_code: str) -> None:
+    if not _ERROR_CODE.fullmatch(error_code):
+        raise ValueError("error_code must be 1-60 characters of a-z and _")
+
+
+def _due(table: Table, now: datetime, model_version: str) -> ColumnElement[bool]:
+    """The four-part due condition of ``revnex_priority_due_work`` (migration
+    0014), term for term: dirty, pending, expired, or another model version.
+    ``retry_after`` is NOT part of it (discovery filters it separately). A test
+    compares the two for every state; change both or neither."""
+    c = table.c
+    return or_(
+        c.dirty,
+        c.valid_until.is_(None),
+        c.valid_until <= now,
+        c.model_version != model_version,
+    )
+
+
+async def record_failure(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    *,
+    entity: Literal["company", "orphan"],
+    entity_id: uuid.UUID,
+    observed_revision: int | None,
+    error_code: str,
+    now: datetime,
+    model_version: str = MODEL_VERSION,
+) -> bool:
+    """Back off an entity whose attempt failed: ``failed_attempts + 1``,
+    ``retry_after = now + failure_backoff(failed_attempts)``, ``last_error_code``.
+    Run it in its OWN short transaction, after the failed attempt rolled back.
+
+    ``observed_revision`` is the last COMMITTED ``dirty_revision`` captured
+    BEFORE the failed attempt (``capture_company_revisions(mark=False)`` /
+    ``read_*`` / ``lock_and_read_*``), never a value the failed attempt
+    produced. The update applies only while the row still has exactly that
+    revision AND is still due (``_due``, the discovery function's condition):
+    a newer mark, or a row fixed meanwhile, is left alone (returns False), so
+    a newer revision can never receive a stale back-off. It NEVER writes
+    ``dirty_revision``, ``computed_revision`` or any result column.
+
+    ``observed_revision`` None means no row existed when the attempt started:
+    a PENDING row carrying the failure is inserted for a company of the
+    organization (or an open opportunity without company), unless a row
+    exists by now. Input is validated before the first statement."""
+    if entity not in ("company", "orphan"):
+        raise ValueError("entity must be 'company' or 'orphan'")
+    _require_aware(now)
+    _check_error_code(error_code)
+    if observed_revision is not None and observed_revision < 1:
+        raise ValueError("observed_revision must be a captured dirty_revision (>= 1) or None")
+    company = entity == "company"
+    table, key = (_C, _C.c.company_id) if company else (_O, _O.c.opportunity_id)
+
+    if observed_revision is not None:
+        conditions = [
+            table.c.organization_id == organization_id,
+            key == entity_id,
+            table.c.dirty_revision == observed_revision,
+            _due(table, now, model_version),
+        ]
+        if not company:
+            conditions.append(_O.c.company_id.is_(None))
+        stored = await session.execute(
+            update(table)
+            .where(*conditions)
+            .values(
+                failed_attempts=table.c.failed_attempts + 1,
+                retry_after=literal(now, DateTime(timezone=True)) + _BACKOFF_INTERVAL,
+                last_error_code=error_code,
+                updated_at=func.now(),
+            )
+            .returning(table.c.id)
+        )
+        return stored.first() is not None
+
+    carried = (
+        literal(model_version, String),
+        literal(1, Integer),
+        literal(now + failure_backoff(0), DateTime(timezone=True)),
+        literal(error_code, String),
+    )
+    if company:
+        source = select(Company.organization_id, Company.id, *carried).where(
+            Company.organization_id == organization_id, Company.id == entity_id
+        )
+    else:
+        source = select(Opportunity.organization_id, Opportunity.id, *carried).where(
+            Opportunity.organization_id == organization_id,
+            Opportunity.id == entity_id,
+            Opportunity.company_id.is_(None),
+            Opportunity.status == OpportunityStatus.OPEN.value,
+        )
+    inserted = await session.execute(
+        pg_insert(table)
+        .from_select(
+            [
+                "organization_id",
+                key.name,
+                "model_version",
+                "failed_attempts",
+                "retry_after",
+                "last_error_code",
+            ],
+            source,
+        )
+        .on_conflict_do_nothing(index_elements=[table.c.organization_id, key])
+        .returning(table.c.id)
+    )
+    return inserted.first() is not None
+
+
+async def delete_orphan_result(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    opportunity_id: uuid.UUID,
+    *,
+    seen_revision: int,
+) -> bool:
+    """Delete an obsolete ORPHAN row (its opportunity was closed, deleted or
+    moved to a company) by compare-and-swap: only while it is still an orphan
+    with ``dirty_revision == seen_revision`` (captured before the facts were
+    loaded). A group row is never deleted here. Returns whether a row went."""
+    if seen_revision < 1:
+        raise ValueError("seen_revision must come from read_orphan_revisions / lock_and_read_*")
+    deleted = await session.execute(
+        delete(_O)
+        .where(
+            _O.c.organization_id == organization_id,
+            _O.c.opportunity_id == opportunity_id,
+            _O.c.company_id.is_(None),
+            _O.c.dirty_revision == seen_revision,
+        )
+        .returning(_O.c.id)
+    )
+    return deleted.first() is not None
+
+
 # --- currency threshold fan-out requests -------------------------------------------------------
 
 
@@ -880,3 +1266,41 @@ async def complete_fanout(
     if row is None:
         raise LookupError("no fan-out request with that generation")
     return bool(row[1] >= row[0])
+
+
+async def record_fanout_failure(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    currency: str,
+    generation: int,
+    *,
+    now: datetime,
+) -> bool:
+    """Back off a fan-out request whose processing of ``generation`` failed:
+    ``failed_attempts + 1``, ``retry_after = now + failure_backoff(failed_attempts)``.
+    Only while ``generation`` is still the newest request AND still pending: a
+    newer request (it must be processed soon) or a completed one is left alone
+    (returns False). Generations are never changed; ``complete_fanout`` resets
+    the back-off. The table has no error-code column: callers log the code."""
+    _check_currency(currency)
+    if generation < 1:
+        raise ValueError("generation must be at least 1")
+    _require_aware(now)
+    row = (
+        await session.execute(
+            update(_F)
+            .where(
+                _F.c.organization_id == organization_id,
+                _F.c.currency == currency,
+                _F.c.generation == generation,
+                _F.c.processed_generation < _F.c.generation,
+            )
+            .values(
+                failed_attempts=_F.c.failed_attempts + 1,
+                retry_after=literal(now, DateTime(timezone=True)) + _BACKOFF_INTERVAL,
+                updated_at=func.now(),
+            )
+            .returning(_F.c.id)
+        )
+    ).first()
+    return row is not None

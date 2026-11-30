@@ -30,6 +30,7 @@ from app.db.worker_identity import (
 )
 from app.modules.integrations.runtime import build_runtime
 from app.modules.integrations.worker import IntegrationWorker
+from app.modules.intelligence.loop import PriorityLoop, PrioritySafetyError, describe
 
 logger = logging.getLogger("revnex.worker")
 
@@ -70,8 +71,26 @@ async def _main() -> int:
         await redis.close()
         return 2
     logger.info("Worker database identity verified", extra={"role": WORKER_ROLE})
+    # Sprint 4E-3b.2c: the priority loop, OFF unless PRIORITY_WORKER_ENABLED.
+    # When enabled, the lock-timeout guarantee must verify, or the worker
+    # refuses to start (exit code 2) instead of running without it.
+    priority: PriorityLoop | None = None
+    if settings.priority_worker_enabled:
+        priority = PriorityLoop(database, settings)
+        try:
+            safety = await priority.verify()
+        except PrioritySafetyError as exc:
+            logger.error("Priority worker refused to start: %s", exc)
+            await database.dispose()
+            await redis.close()
+            return 2
+        logger.info("Priority worker enabled", extra=describe(safety))
+    else:
+        logger.info("Priority worker disabled (PRIORITY_WORKER_ENABLED=false)")
     runtime, http = build_runtime(settings, redis.client)
-    worker = IntegrationWorker(database, runtime, concurrency=settings.worker_concurrency)
+    worker = IntegrationWorker(
+        database, runtime, concurrency=settings.worker_concurrency, priority=priority
+    )
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

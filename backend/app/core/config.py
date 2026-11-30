@@ -191,6 +191,21 @@ class Settings(BaseSettings):
     worker_shutdown_grace_seconds: float = Field(default=30.0, ge=0, le=600)
     integration_sync_rate_limit_per_hour: int = Field(default=60, ge=1, le=10000)
 
+    # --- Priority worker (Sprint 4E-3b.2c; docs/priority-worker.md) ----------------
+    # OFF by default: enable only after the rollout prerequisites (migration
+    # 0014 applied, WORKER_DATABASE_URL provisioned) are verified.
+    priority_worker_enabled: bool = False
+    priority_poll_seconds: float = Field(default=10.0, ge=1, le=300)
+    # Companies per batch transaction (orphans: 4x this).
+    priority_batch_size: int = Field(default=25, ge=1, le=200)
+    # Identifiers per discovery call (the database function clamps at 1000).
+    priority_discovery_page_size: int = Field(default=200, ge=1, le=1000)
+    # The worker YIELDS: every priority transaction gives up a lock wait after
+    # this long. Must be STRICTLY below PostgreSQL's effective deadlock_timeout
+    # (checked at startup and every cycle; the worker refuses otherwise).
+    priority_lock_timeout_ms: int = Field(default=500, ge=1, le=60_000)
+    priority_statement_timeout_seconds: int = Field(default=30, ge=1, le=600)
+
     @field_validator(
         "integration_oauth_redirect_url",
         "hubspot_webhook_target_url",
