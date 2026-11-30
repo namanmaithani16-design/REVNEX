@@ -68,6 +68,9 @@ jobs:
       DATABASE_URL: postgresql+asyncpg://revnex_app:ci-only-app-password-0123456789@localhost:5432/revnex_test
       REVNEX_TEST_DATABASE_URL: postgresql+asyncpg://revnex:ci-only-password@localhost:5432/revnex_test
       REVNEX_TEST_APP_DATABASE_URL: postgresql+asyncpg://revnex_app:ci-only-app-password-0123456789@localhost:5432/revnex_test
+      # Worker role (migration 0014), given this CI-only password by provisioning.
+      WORKER_DATABASE_URL: postgresql+asyncpg://revnex_worker:ci-only-worker-password-0123456789@localhost:5432/revnex_test
+      REVNEX_TEST_WORKER_DATABASE_URL: postgresql+asyncpg://revnex_worker:ci-only-worker-password-0123456789@localhost:5432/revnex_test
       REVNEX_TEST_REDIS_URL: redis://localhost:6379/15
       # CI-only throwaway value (Alembic loads the full app settings).
       JWT_SECRET_KEY: ci-only-jwt-secret-not-used-anywhere-else-0123456789
@@ -104,6 +107,18 @@ jobs:
                   "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb "
                   "FROM pg_roles WHERE rolname = 'revnex_app'")
               assert role is not None and not any(role), dict(role or {})
+              # Migration 0014: the worker and discovery-owner roles are not privileged,
+              # the discovery role cannot log in and has no members.
+              for name in ("revnex_worker", "revnex_priority_discovery"):
+                  role = await conn.fetchrow(
+                      "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication "
+                      "FROM pg_roles WHERE rolname = $1", name)
+                  assert role is not None and not any(role), (name, dict(role or {}))
+              assert not await conn.fetchval(
+                  "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'revnex_priority_discovery'")
+              assert await conn.fetchval(
+                  "SELECT count(*) FROM pg_auth_members WHERE roleid = "
+                  "'revnex_priority_discovery'::regrole") == 0
               unforced = await conn.fetch(
                   "SELECT relname FROM pg_class WHERE relname = ANY($1::text[]) "
                   "AND NOT (relrowsecurity AND relforcerowsecurity)",
@@ -198,6 +213,23 @@ jobs:
           # Sprint 2.5: the backend container is connected as the restricted role.
           docker compose exec -T postgres psql -U revnex -d revnex -Atc \
             "SELECT count(*) FROM pg_stat_activity WHERE usename = 'revnex_app'" | grep -qv '^0$'
+          # Sprint 4E-3b.2b: the worker container is connected as its own role.
+          # Bounded retry (at most 30 x 2 s): `--wait` does not wait for the
+          # worker (it has no healthcheck), so it may still be starting.
+          worker_connected=""
+          for attempt in $(seq 1 30); do
+            count=$(docker compose exec -T postgres psql -U revnex -d revnex -Atc \
+              "SELECT count(*) FROM pg_stat_activity WHERE usename = 'revnex_worker'" || true)
+            if [ -n "$count" ] && [ "$count" != "0" ]; then
+              worker_connected=yes
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$worker_connected" ]; then
+            echo "The worker never connected as revnex_worker (60 s)." >&2
+            exit 1
+          fi
       - name: Show logs on failure
         if: failure()
         run: docker compose --profile app logs

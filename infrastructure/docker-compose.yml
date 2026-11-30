@@ -84,7 +84,8 @@ services:
       retries: 10
 
   # One-off job: applies database migrations as the OWNER, gives the
-  # restricted runtime role its password, then exits.
+  # restricted runtime roles (revnex_app, revnex_worker) their passwords,
+  # then exits.
   migrate:
     profiles: ["app"]
     build:
@@ -94,6 +95,13 @@ services:
     environment:
       <<: *backend-environment
       MIGRATION_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-revnex}:${POSTGRES_PASSWORD:?not set. Create the root .env (Copy-Item .env.example .env) and run 'docker compose' from the repository root}@postgres:5432/${POSTGRES_DB:-revnex}
+      # Deliberately NOT ${...:?}: Compose checks those for every service, even
+      # ones whose profile is off, so a missing worker password would also block
+      # `docker compose up -d` (PostgreSQL + Redis only). An unset value renders
+      # an EMPTY password, which provisioning (this job) and the worker both
+      # refuse ("WORKER_DATABASE_URL has no password"), so the `app` profile
+      # still fails closed and the worker never falls back to DATABASE_URL.
+      WORKER_DATABASE_URL: &worker-database-url postgresql+asyncpg://revnex_worker:${POSTGRES_WORKER_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-revnex}
     depends_on:
       postgres:
         condition: service_healthy
@@ -116,7 +124,9 @@ services:
       - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
 
   # Background worker: integration syncs and webhook processing (Sprint 3).
-  # Same image and the same RESTRICTED database role as the API.
+  # Same image; its OWN restricted login revnex_worker (Sprint 4E-3b.2b): a
+  # member of revnex_app, so the same privileges and Row-Level Security, plus
+  # the cross-tenant priority discovery. It never uses DATABASE_URL.
   worker:
     profiles: ["app"]
     build:
@@ -124,7 +134,9 @@ services:
     image: revnex-backend:local
     restart: unless-stopped
     command: ["python", "-m", "app.worker"]
-    environment: *backend-environment
+    environment:
+      <<: *backend-environment
+      WORKER_DATABASE_URL: *worker-database-url
     # Graceful shutdown: current jobs get WORKER_SHUTDOWN_GRACE_SECONDS.
     stop_grace_period: 40s
     # The image's HTTP healthcheck is for the API; the worker serves no HTTP.

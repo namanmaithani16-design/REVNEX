@@ -3,6 +3,10 @@
 Runs integration syncs and webhook processing outside the API process, so a
 slow CRM never blocks web requests. Stop it with Ctrl+C or SIGTERM: current
 jobs get a grace period, then are handed back to the queue.
+
+It connects ONLY as ``revnex_worker`` from WORKER_DATABASE_URL (Sprint
+4E-3b.2b; see app/db/worker_identity.py) and refuses to start (exit code 2)
+when that login is missing or not the expected identity.
 """
 
 import asyncio
@@ -12,11 +16,18 @@ import signal
 import sys
 
 from redis.asyncio import Redis
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.cache.redis import RedisClient
 from app.core.config import get_settings
 from app.core.logging import configure_logging
-from app.db.session import Database
+from app.db.session import Database, UnsafeDatabaseRoleError
+from app.db.worker_identity import (
+    WORKER_ROLE,
+    WorkerIdentityError,
+    validate_worker_settings,
+    verify_worker_connection,
+)
 from app.modules.integrations.runtime import build_runtime
 from app.modules.integrations.worker import IntegrationWorker
 
@@ -40,7 +51,25 @@ async def _main() -> int:
             decode_responses=True,
         )
     )
-    database = Database.from_settings(settings)  # restricted role, RLS applies
+    # The worker's OWN login (Sprint 4E-3b.2b): revnex_worker from
+    # WORKER_DATABASE_URL, never the API's DATABASE_URL. Restricted role, RLS
+    # applies, and the privilege guard checks every connection.
+    try:
+        validate_worker_settings(settings)
+    except WorkerIdentityError as exc:
+        logger.error("Worker database configuration refused: %s", exc)
+        await redis.close()
+        return 2
+    database = Database.from_settings(settings, worker=True)
+    try:
+        await verify_worker_connection(database)
+    except (WorkerIdentityError, SQLAlchemyError, UnsafeDatabaseRoleError, OSError) as exc:
+        message = str(exc) if isinstance(exc, WorkerIdentityError) else type(exc).__name__
+        logger.error("Worker database login refused: %s", message)
+        await database.dispose()
+        await redis.close()
+        return 2
+    logger.info("Worker database identity verified", extra={"role": WORKER_ROLE})
     runtime, http = build_runtime(settings, redis.client)
     worker = IntegrationWorker(database, runtime, concurrency=settings.worker_concurrency)
 

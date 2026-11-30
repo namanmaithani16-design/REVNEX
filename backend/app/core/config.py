@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     # The database OWNER, used only by Alembic and `python -m app.db.provision`.
     # Never given to the running API.
     migration_database_url: SecretStr | None = None
+    # The background worker's login (Sprint 4E-3b.2b): role ``revnex_worker``
+    # (migration 0014), a member of revnex_app that alone may run the
+    # cross-tenant priority discovery. REQUIRED by `python -m app.worker`
+    # (never a fallback to DATABASE_URL); the API never reads it.
+    worker_database_url: SecretStr | None = None
     database_pool_size: int = Field(default=5, ge=1, le=100)
     database_max_overflow: int = Field(default=10, ge=0, le=100)
     database_pool_timeout_seconds: float = Field(default=30.0, gt=0)
@@ -207,7 +212,7 @@ class Settings(BaseSettings):
             return [origin.strip().rstrip("/") for origin in value.split(",") if origin.strip()]
         return value
 
-    @field_validator("database_url", "migration_database_url")
+    @field_validator("database_url", "migration_database_url", "worker_database_url")
     @classmethod
     def _validate_database_url(cls, value: SecretStr | None) -> SecretStr | None:
         if value is None:

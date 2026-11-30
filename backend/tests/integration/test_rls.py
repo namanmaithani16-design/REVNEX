@@ -785,25 +785,41 @@ async def test_priority_grants_policies_and_forced_rls_are_exact(
         )
         for command in commands
     ]
-    assert [tuple(row) for row in policies] == expected_policies  # no owner policies
+    # Migration 0014: one SELECT policy per table for the discovery-owner role ONLY.
+    expected_policies += [
+        (table, f"{table}_discovery_select", "SELECT", "revnex_priority_discovery")
+        for table in PRIORITY_TABLES
+    ]
+    # No owner policies, nothing for any other role.
+    assert [tuple(row) for row in policies] == sorted(expected_policies)
 
 
-async def test_migration_0013_adds_no_security_definer_function(runtime: AsyncConnection) -> None:
+async def test_security_definer_functions_are_exactly_the_reviewed_ones(
+    runtime: AsyncConnection,
+) -> None:
+    """The four existing cross-tenant lookups (owned by the migration owner)
+    plus migration 0014's discovery function, owned by the narrow NOLOGIN
+    role revnex_priority_discovery (tests/integration/test_worker_security.py)."""
     definers = (
         await runtime.execute(
             text(
-                "SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+                "SELECT p.proname, pg_get_userbyid(p.proowner) FROM pg_proc p "
+                "JOIN pg_namespace n ON n.oid = p.pronamespace "
                 "WHERE n.nspname = 'public' AND p.prosecdef ORDER BY 1"
             )
         )
-    ).scalars()
-    assert list(definers) == [
-        "revnex_engagement_candidates",
-        "revnex_integration_due_work",
-        "revnex_route_salesforce_webhook",
-        "revnex_route_webhook",
-    ]
-    missing = await runtime.scalar(
-        text("SELECT count(*) FROM pg_proc WHERE proname = 'revnex_priority_due_work'")
+    ).all()
+    owner = await runtime.scalar(
+        text(
+            "SELECT pg_get_userbyid(proowner) FROM pg_proc "
+            "WHERE proname = 'revnex_engagement_candidates'"
+        )
     )
-    assert missing == 0
+    assert [tuple(row) for row in definers] == [
+        ("revnex_engagement_candidates", owner),
+        ("revnex_integration_due_work", owner),
+        ("revnex_priority_due_work", "revnex_priority_discovery"),
+        ("revnex_route_salesforce_webhook", owner),
+        ("revnex_route_webhook", owner),
+    ]
+    assert owner != "revnex_priority_discovery"

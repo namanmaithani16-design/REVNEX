@@ -8,6 +8,8 @@ REVNEX_TEST_DATABASE_URL is set. Two logins are used, exactly as in production:
 * REVNEX_TEST_APP_DATABASE_URL - the restricted runtime role ``revnex_app``:
                                  the API under test uses ONLY this, so every
                                  test also runs under Row-Level Security.
+* REVNEX_TEST_WORKER_DATABASE_URL - the worker role ``revnex_worker``
+                                 (Sprint 4E-3b.2b): worker-security tests.
 
 Safety rules:
 
@@ -91,6 +93,23 @@ def test_app_database_url(test_database_url: str) -> str:
 
 
 @pytest.fixture(scope="session")
+def test_worker_database_url(test_app_database_url: str) -> str:
+    """The worker login ``revnex_worker`` (Sprint 4E-3b.2b, migration 0014)."""
+    url = os.environ.get("REVNEX_TEST_WORKER_DATABASE_URL")
+    if not url:
+        # Not a skip: the worker-security tests must run wherever the suite runs.
+        pytest.exit(
+            "REVNEX_TEST_WORKER_DATABASE_URL is not set. Point it at the same test database "
+            "as the worker role revnex_worker (see docs/development-guide.md).",
+            returncode=2,
+        )
+    _require_test_database(url, "REVNEX_TEST_WORKER_DATABASE_URL")
+    if urlsplit(url).path != urlsplit(test_app_database_url).path:
+        pytest.exit("All test database URLs must name the same database.", returncode=2)
+    return url
+
+
+@pytest.fixture(scope="session")
 def migrated_database(test_database_url: str) -> str:
     # No ini file -> Alembic does not reconfigure logging for the test run.
     config = Config()
@@ -120,6 +139,26 @@ async def app_database(database: Database, test_app_database_url: str) -> AsyncI
     """RUNTIME connection (revnex_app): what the API under test uses."""
     db = Database.from_settings(
         make_settings(database_url=test_app_database_url, **CONNECT_TIMEOUT)
+    )
+    try:
+        yield db
+    finally:
+        await db.dispose()
+
+
+@pytest.fixture
+async def worker_database(
+    database: Database, test_app_database_url: str, test_worker_database_url: str
+) -> AsyncIterator[Database]:
+    """WORKER connection (revnex_worker): built exactly like app/worker.py builds
+    it (``worker=True``); the privilege guard applies, as in production."""
+    db = Database.from_settings(
+        make_settings(
+            database_url=test_app_database_url,
+            worker_database_url=test_worker_database_url,
+            **CONNECT_TIMEOUT,
+        ),
+        worker=True,
     )
     try:
         yield db
