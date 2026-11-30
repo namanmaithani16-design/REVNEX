@@ -426,3 +426,175 @@ async def test_loading_is_deterministic(
         second = await service.load_intelligence_facts(session, uuid.UUID(ada.organization_id), now)
     assert first == second
     assert list(first.contexts) == sorted(first.contexts, key=str)  # stable company order
+
+
+# --- Sprint 4E-3b.2: company / orphan sets and upcoming activities ---------------------------
+
+
+async def test_sets_equal_the_organization_wide_subsets(
+    register: Callable[..., Any], app_database: Database, database: Database
+) -> None:
+    ada: Actor = await register("ada")
+    assert ada.organization_id
+    ids = await _seed(ada, database)
+    org = uuid.UUID(ada.organization_id)
+    now = datetime.now(UTC)
+    acme, globex, initech = (uuid.UUID(ids[n]) for n in ("Acme", "Globex", "Initech"))
+    orphan = uuid.UUID(ids["orphan"])
+    async with _tenant_session(app_database, ada.organization_id) as session:
+        everything = await service.load_intelligence_facts(session, org, now)
+        for companies, orphans in (
+            ([acme], []),
+            ([acme, initech], [orphan]),
+            ([], [orphan]),
+            ([globex, acme, initech], [orphan]),  # input order does not matter
+            ([], []),
+        ):
+            part = await service.load_intelligence_facts(
+                session, org, now, company_ids=companies, orphan_ids=orphans
+            )
+            assert part.contexts == {c: everything.contexts[c] for c in sorted(companies, key=str)}
+            assert list(part.contexts) == sorted(companies, key=str)
+            assert part.orphan_opportunities == tuple(
+                o for o in everything.orphan_opportunities if o.id in orphans
+            )
+            assert part.orphan_signals == {
+                k: v for k, v in everything.orphan_signals.items() if k in orphans
+            }
+            for currency, thresholds in part.thresholds.items():
+                assert everything.thresholds[currency] == thresholds  # org-wide percentiles
+            assert part.upcoming.next_company_activity_at == {
+                c: t
+                for c, t in everything.upcoming.next_company_activity_at.items()
+                if c in companies
+            }
+    assert everything.orphan_signals[orphan]  # the orphan's linked signal is in the seed
+
+
+async def test_sets_ignore_unknown_ids_and_never_load_non_orphans_as_orphans(
+    register: Callable[..., Any], app_database: Database, database: Database
+) -> None:
+    ada: Actor = await register("ada")
+    bob: Actor = await register("bob")
+    assert ada.organization_id and bob.organization_id
+    ids = await _seed(ada, database)
+    bob_company = uuid.UUID(await _post(bob, "/api/v1/companies", {"name": "Bob Co"}))
+    org = uuid.UUID(ada.organization_id)
+    now = datetime.now(UTC)
+    async with _tenant_session(app_database, ada.organization_id) as session:
+        everything = await service.load_intelligence_facts(session, org, now)
+        grouped = everything.contexts[uuid.UUID(ids["Acme"])].opportunities[0].id
+        part = await service.load_intelligence_facts(
+            session,
+            org,
+            now,
+            company_ids=[uuid.uuid4(), bob_company],  # unknown / another organization
+            orphan_ids=[grouped, uuid.uuid4()],  # an opportunity WITH a company is no orphan
+        )
+    assert part.contexts == {} and part.orphan_opportunities == ()
+    assert part.upcoming.next_company_activity_at == {}
+
+
+async def test_company_id_cannot_be_combined_with_sets(
+    register: Callable[..., Any], app_database: Database
+) -> None:
+    ada: Actor = await register("ada")
+    assert ada.organization_id
+    org = uuid.UUID(ada.organization_id)
+    async with _tenant_session(app_database, ada.organization_id) as session:
+        for sets in ({"company_ids": []}, {"orphan_ids": []}):
+            with pytest.raises(ValueError, match="cannot be combined"):
+                await service.load_intelligence_facts(
+                    session, org, datetime.now(UTC), company_id=uuid.uuid4(), **sets
+                )
+
+
+async def test_sets_always_run_seven_queries(
+    register: Callable[..., Any], app_database: Database, database: Database
+) -> None:
+    ada: Actor = await register("ada")
+    assert ada.organization_id
+    ids = await _seed(ada, database)
+    org = uuid.UUID(ada.organization_id)
+    now = datetime.now(UTC)
+    acme, orphan = uuid.UUID(ids["Acme"]), uuid.UUID(ids["orphan"])
+
+    async def count(**sets: Any) -> int:
+        async with _tenant_session(app_database, ada.organization_id or "") as session:
+            await session.execute(text("SELECT 1"))  # begin the transaction outside the count
+            with _count_queries(app_database) as statements:
+                await service.load_intelligence_facts(session, org, now, **sets)
+            return len(statements)
+
+    for sets in (
+        {"company_ids": [acme]},
+        {"orphan_ids": [orphan]},
+        {"company_ids": [acme], "orphan_ids": [orphan]},
+        {"company_ids": [], "orphan_ids": []},
+        {"company_ids": [uuid.UUID(ids[n]) for n in ("Acme", "Globex", "Initech")]},
+    ):
+        assert await count(**sets) == 7, sets
+
+
+async def test_upcoming_activity_facts(
+    register: Callable[..., Any], app_database: Database, database: Database
+) -> None:
+    """The earliest FUTURE counted activity per company and per open
+    opportunity; notes never count; past activities and the rules' inputs
+    are unaffected."""
+    ada: Actor = await register("ada")
+    assert ada.organization_id
+    ids = await _seed(ada, database)
+    org = uuid.UUID(ada.organization_id)
+    acme, orphan = uuid.UUID(ids["Acme"]), uuid.UUID(ids["orphan"])
+    now = datetime.now(UTC)
+    async with _tenant_session(app_database, ada.organization_id) as session:
+        before = await service.load_intelligence_facts(session, org, now)
+    deal = before.contexts[acme].opportunities[0].id
+    base = now.replace(microsecond=0)
+    planned = {
+        "note": base + timedelta(days=1),  # notes never count
+        "call": base + timedelta(days=2),
+        "meeting": base + timedelta(days=3),
+    }
+    for kind, at in planned.items():
+        body: dict[str, Any] = {
+            "activity_type": kind,
+            "title": kind,
+            "occurred_at": at.isoformat(),
+            "company_id": str(acme),
+        }
+        if kind == "meeting":
+            body["opportunity_id"] = str(deal)
+        await _post(ada, "/api/v1/activities", body)
+    orphan_email = base + timedelta(days=4)
+    await _post(
+        ada,
+        "/api/v1/activities",
+        {
+            "activity_type": "email",
+            "title": "orphan",
+            "occurred_at": orphan_email.isoformat(),
+            "opportunity_id": str(orphan),
+        },
+    )
+    async with _tenant_session(app_database, ada.organization_id) as session:
+        facts = await service.load_intelligence_facts(session, org, now)
+        alone = await service.load_intelligence_facts(
+            session, org, now, company_ids=[acme], orphan_ids=[orphan]
+        )
+    upcoming = facts.upcoming
+    assert upcoming.next_company_activity_at == {acme: planned["call"]}  # earliest counted
+    assert upcoming.next_opportunity_activity_at == {
+        deal: planned["meeting"],
+        orphan: orphan_email,
+    }
+    assert alone.upcoming == upcoming  # the same facts through the sets
+    # The rules' inputs ignore future activities: last activity times unchanged.
+    assert facts.contexts[acme].activity.last_completed_at == (
+        before.contexts[acme].activity.last_completed_at
+    )
+    assert {o.id: o.last_activity_at for o in facts.contexts[acme].opportunities} == {
+        o.id: o.last_activity_at for o in before.contexts[acme].opportunities
+    }
+    assert facts.contexts[acme].activity.next_meeting_at == planned["meeting"]

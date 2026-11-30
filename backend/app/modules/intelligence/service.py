@@ -13,19 +13,22 @@ Every query filters on the caller's organization explicitly AND runs in the
 caller's tenant session (Row-Level Security). One ``now`` per request is
 passed through the whole evaluation.
 
-Shared loader ``load_intelligence_facts`` (organization-wide, or narrowed to
-one company with ``company_id``). Always exactly SEVEN queries, whatever the
+Shared loader ``load_intelligence_facts`` (organization-wide, narrowed to one
+company with ``company_id``, or to the SETS ``company_ids`` / ``orphan_ids``
+of a worker batch, Sprint 4E-3b.2). Always exactly SEVEN queries, whatever the
 number of companies, opportunities, signals or activities (no N+1):
   L1 companies                         (id, name, owner, lifecycle)
   L2 open opportunities                (the columns the rules use)
-  L3 last completed activity per open opportunity (one GROUP BY)
+  L3 last completed AND next future activity per open opportunity (GROUP BY)
   L4 latest engagement-v1 snapshot per company     (DISTINCT ON)
   L5 effective signals                 (active and not expired at ``now``)
-  L6 activity facts per company        (one GROUP BY with FILTER clauses)
+  L6 activity facts (+ next future activity) per company (GROUP BY + FILTER)
   L7 amount thresholds per currency    (percentile_disc over ALL open
                                         opportunities of the organization)
 The detail endpoints use the same loader with ``company_id``, so a company is
-always evaluated from identical facts whichever endpoint asks.
+always evaluated from identical facts whichever endpoint asks. The future
+activities are returned separately (``OrganizationFacts.upcoming``) for
+``validity.next_change_at``; they never enter the rules' inputs.
 """
 
 import uuid
@@ -78,15 +81,44 @@ class CompanyContext:
 
 
 @dataclass(frozen=True, slots=True)
+class UpcomingFacts:
+    """When a loader "done" filter (``occurred_at <= now``) will START counting
+    a future activity (Sprint 4E-3b.2, input of ``validity.next_change_at``):
+    the earliest counted activity (call / meeting / email) with
+    ``occurred_at > now`` per loaded company (by ``activities.company_id``) and
+    per loaded open opportunity (by ``activities.opportunity_id``). Kept OUT of
+    ``CompanyContext`` so the rules' inputs are unchanged."""
+
+    next_company_activity_at: dict[uuid.UUID, datetime] = field(default_factory=dict)
+    next_opportunity_activity_at: dict[uuid.UUID, datetime] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
 class OrganizationFacts:
     """Result of the shared loader."""
 
     contexts: dict[uuid.UUID, CompanyContext]  # one per company in scope, keyed by id
-    # Open opportunities without a company (organization-wide loads only), and
-    # the effective signals linked to each of them.
+    # Open opportunities without a company (organization-wide loads, or the
+    # requested ``orphan_ids``), and the effective signals linked to each.
     orphan_opportunities: tuple[rules.OpportunityFacts, ...] = ()
     orphan_signals: dict[uuid.UUID, tuple[rules.SignalFacts, ...]] = field(default_factory=dict)
     thresholds: dict[str, rules.CurrencyThresholds] = field(default_factory=dict)
+    upcoming: UpcomingFacts = field(default_factory=UpcomingFacts)
+
+
+@dataclass(frozen=True, slots=True)
+class _Scope:
+    """What one load covers: the whole organization (nothing set), ONE company
+    (``company_id``, the detail endpoints) or explicit SETS (``company_ids``
+    and / or ``orphan_ids``, the worker's batches; missing ids are absent)."""
+
+    company_id: uuid.UUID | None = None
+    company_ids: tuple[uuid.UUID, ...] | None = None
+    orphan_ids: tuple[uuid.UUID, ...] | None = None
+
+    @property
+    def is_set(self) -> bool:
+        return self.company_ids is not None or self.orphan_ids is not None
 
 
 # --- row conversion --------------------------------------------------------------------------
@@ -197,8 +229,12 @@ async def _effective_signals(
     *,
     company_id: uuid.UUID | None = None,
     opportunity_id: uuid.UUID | None = None,
+    company_ids: Sequence[uuid.UUID] | None = None,
+    orphan_ids: Sequence[uuid.UUID] | None = None,
 ) -> tuple[rules.SignalFacts, ...]:
-    """Active and not expired at ``now``; optionally one company or one opportunity."""
+    """Active and not expired at ``now``; optionally one company or one
+    opportunity, or the SETS of a batch: the companies' signals plus the
+    signals linked to the orphan opportunities."""
     query = select(*_SIGNAL_COLUMNS).where(
         BuyingSignal.organization_id == organization_id,
         BuyingSignal.status == SignalStatus.ACTIVE.value,
@@ -208,20 +244,85 @@ async def _effective_signals(
         query = query.where(BuyingSignal.company_id == company_id)
     if opportunity_id is not None:
         query = query.where(BuyingSignal.opportunity_id == opportunity_id)
+    if company_ids is not None or orphan_ids is not None:
+        query = query.where(
+            or_(
+                BuyingSignal.company_id.in_(company_ids or ()),
+                BuyingSignal.opportunity_id.in_(orphan_ids or ()),
+            )
+        )
     rows = await session.execute(query.order_by(BuyingSignal.id))
     return tuple(_signal_facts(r) for r in rows)
 
 
 def _open_opportunity_scope(
-    organization_id: uuid.UUID, company_id: uuid.UUID | None
+    organization_id: uuid.UUID, company_id: uuid.UUID | None, scope: _Scope | None = None
 ) -> list[ColumnElement[bool]]:
-    scope: list[ColumnElement[bool]] = [
+    conditions: list[ColumnElement[bool]] = [
         Opportunity.organization_id == organization_id,
         Opportunity.status == _OPEN,
     ]
     if company_id is not None:
-        scope.append(Opportunity.company_id == company_id)
-    return scope
+        conditions.append(Opportunity.company_id == company_id)
+    if scope is not None and scope.is_set:
+        # The batch: the companies' open opportunities and the requested
+        # orphans (open, without company). Empty sets match nothing.
+        conditions.append(
+            or_(
+                Opportunity.company_id.in_(scope.company_ids or ()),
+                and_(
+                    Opportunity.company_id.is_(None),
+                    Opportunity.id.in_(scope.orphan_ids or ()),
+                ),
+            )
+        )
+    return conditions
+
+
+async def _activity_by_opportunity(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    now: datetime,
+    *,
+    company_id: uuid.UUID | None = None,
+    opportunity_ids: Sequence[uuid.UUID] | None = None,
+    scope: _Scope | None = None,
+) -> tuple[dict[uuid.UUID, datetime], dict[uuid.UUID, datetime]]:
+    """ONE query per open opportunity: the latest COMPLETED call / meeting /
+    email (``occurred_at <= now``) and the earliest FUTURE one
+    (``occurred_at > now``). The opportunities are selected in SQL, not
+    passed as a long id list. Returns (last, next); absent = none."""
+    if opportunity_ids is not None:
+        target: Any = Activity.opportunity_id.in_(opportunity_ids)
+    else:
+        target = Activity.opportunity_id.in_(
+            select(Opportunity.id).where(
+                *_open_opportunity_scope(organization_id, company_id, scope)
+            )
+        )
+    rows = await session.execute(
+        select(
+            Activity.opportunity_id,
+            func.max(Activity.occurred_at).filter(Activity.occurred_at <= now),
+            func.min(Activity.occurred_at).filter(Activity.occurred_at > now),
+        )
+        .where(
+            Activity.organization_id == organization_id,
+            target,
+            Activity.activity_type.in_(_COUNTED),
+        )
+        .group_by(Activity.opportunity_id)
+    )
+    last: dict[uuid.UUID, datetime] = {}
+    upcoming: dict[uuid.UUID, datetime] = {}
+    for opportunity_id, done, future in rows:
+        if opportunity_id is None:
+            continue
+        if done is not None:
+            last[opportunity_id] = done
+        if future is not None:
+            upcoming[opportunity_id] = future
+    return last, upcoming
 
 
 async def _last_activity_by_opportunity(
@@ -232,29 +333,19 @@ async def _last_activity_by_opportunity(
     company_id: uuid.UUID | None = None,
     opportunity_ids: Sequence[uuid.UUID] | None = None,
 ) -> dict[uuid.UUID, datetime]:
-    """Latest COMPLETED call / meeting / email per open opportunity (one query;
-    the opportunities are selected in SQL, not passed as a long id list)."""
-    if opportunity_ids is not None:
-        target: Any = Activity.opportunity_id.in_(opportunity_ids)
-    else:
-        target = Activity.opportunity_id.in_(
-            select(Opportunity.id).where(*_open_opportunity_scope(organization_id, company_id))
-        )
-    rows = await session.execute(
-        select(Activity.opportunity_id, func.max(Activity.occurred_at))
-        .where(
-            Activity.organization_id == organization_id,
-            target,
-            Activity.activity_type.in_(_COUNTED),
-            Activity.occurred_at <= now,
-        )
-        .group_by(Activity.opportunity_id)
+    """Latest COMPLETED call / meeting / email per open opportunity (the
+    orphan detail path; same query as the loader's L3)."""
+    last, _ = await _activity_by_opportunity(
+        session, organization_id, now, company_id=company_id, opportunity_ids=opportunity_ids
     )
-    return {opportunity_id: last for opportunity_id, last in rows if opportunity_id is not None}
+    return last
 
 
 async def _latest_snapshots(
-    session: AsyncSession, organization_id: uuid.UUID, company_id: uuid.UUID | None
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    company_id: uuid.UUID | None,
+    scope: _Scope | None = None,
 ) -> dict[uuid.UUID, rules.SnapshotFacts]:
     """Latest engagement-v1 snapshot per company (DISTINCT ON)."""
     query = select(
@@ -272,6 +363,8 @@ async def _latest_snapshots(
     )
     if company_id is not None:
         query = query.where(EngagementSnapshot.company_id == company_id)
+    if scope is not None and scope.is_set:
+        query = query.where(EngagementSnapshot.company_id.in_(scope.company_ids or ()))
     rows = await session.execute(
         query.ext(distinct_on(EngagementSnapshot.company_id)).order_by(
             EngagementSnapshot.company_id,
@@ -295,10 +388,15 @@ async def _latest_snapshots(
 
 
 async def _activity_facts_by_company(
-    session: AsyncSession, organization_id: uuid.UUID, now: datetime, company_id: uuid.UUID | None
-) -> dict[uuid.UUID, rules.ActivityFacts]:
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    now: datetime,
+    company_id: uuid.UUID | None,
+    scope: _Scope | None = None,
+) -> tuple[dict[uuid.UUID, rules.ActivityFacts], dict[uuid.UUID, datetime]]:
     """One GROUP BY company_id with FILTER aggregates (calls, meetings, emails;
-    notes never count). Companies without activities get empty facts."""
+    notes never count). Companies without activities get empty facts. Also
+    returns the earliest FUTURE counted activity per company (upcoming)."""
     counted = Activity.activity_type.in_(_COUNTED)
     done = Activity.occurred_at <= now
     meeting = Activity.activity_type == "meeting"
@@ -314,13 +412,17 @@ async def _activity_facts_by_company(
             func.max(Activity.occurred_at).filter(meeting, done),
             func.min(Activity.occurred_at).filter(meeting, Activity.occurred_at > now),
             func.count().filter(counted, done, Activity.occurred_at > now - _WINDOW),
+            func.min(Activity.occurred_at).filter(counted, Activity.occurred_at > now),
         )
         .where(Activity.organization_id == organization_id, Activity.company_id.is_not(None))
         .group_by(Activity.company_id)
     )
     if company_id is not None:
         query = query.where(Activity.company_id == company_id)
+    if scope is not None and scope.is_set:
+        query = query.where(Activity.company_id.in_(scope.company_ids or ()))
     facts: dict[uuid.UUID, rules.ActivityFacts] = {}
+    upcoming: dict[uuid.UUID, datetime] = {}
     for row in await session.execute(query):
         if row[0] is None:  # excluded by the WHERE clause; keeps the type exact
             continue
@@ -331,7 +433,9 @@ async def _activity_facts_by_company(
             next_meeting_at=row[4],
             has_counted_activity_in_window=bool(row[5]),
         )
-    return facts
+        if row[6] is not None:
+            upcoming[row[0]] = row[6]
+    return facts, upcoming
 
 
 async def currency_thresholds(
@@ -370,15 +474,30 @@ async def load_intelligence_facts(
     now: datetime,
     *,
     company_id: uuid.UUID | None = None,
+    company_ids: Sequence[uuid.UUID] | None = None,
+    orphan_ids: Sequence[uuid.UUID] | None = None,
 ) -> OrganizationFacts:
-    """L1-L7 for the whole organization, or for ONE company (``company_id``;
-    404 when it is not in the organization). Grouping happens in Python so
-    every company receives only its own signals, opportunities and activity."""
+    """L1-L7 for the whole organization, for ONE company (``company_id``; 404
+    when it is not in the organization), or for SETS (``company_ids`` and / or
+    ``orphan_ids``: a worker batch; ids not found are simply absent, and only
+    the requested open orphans are loaded). Always seven queries. Grouping
+    happens in Python so every company receives only its own signals,
+    opportunities and activity. ``upcoming`` holds the future-activity facts
+    ``validity.next_change_at`` needs."""
+    scope = _Scope(
+        company_id=company_id,
+        company_ids=None if company_ids is None else tuple(company_ids),
+        orphan_ids=None if orphan_ids is None else tuple(orphan_ids),
+    )
+    if company_id is not None and scope.is_set:
+        raise ValueError("company_id cannot be combined with company_ids / orphan_ids")
     company_query = select(
         Company.id, Company.name, Company.owner_user_id, Company.lifecycle_stage
     ).where(Company.organization_id == organization_id)
     if company_id is not None:
         company_query = company_query.where(Company.id == company_id)
+    if scope.is_set:
+        company_query = company_query.where(Company.id.in_(scope.company_ids or ()))
     companies = (await session.execute(company_query.order_by(Company.id))).all()  # L1
     if company_id is not None and not companies:
         raise NotFoundError("Company not found.")
@@ -386,23 +505,32 @@ async def load_intelligence_facts(
     opportunity_rows = (  # L2
         await session.execute(
             select(*_opportunity_columns())
-            .where(*_open_opportunity_scope(organization_id, company_id))
+            .where(*_open_opportunity_scope(organization_id, company_id, scope))
             .order_by(Opportunity.id)
         )
     ).all()
-    last_activity = await _last_activity_by_opportunity(  # L3
-        session, organization_id, now, company_id=company_id
+    last_activity, next_opportunity_activity = await _activity_by_opportunity(  # L3
+        session, organization_id, now, company_id=company_id, scope=scope
     )
-    snapshots = await _latest_snapshots(session, organization_id, company_id)  # L4
+    snapshots = await _latest_snapshots(session, organization_id, company_id, scope)  # L4
     signals = await _effective_signals(  # L5
-        session, organization_id, now, company_id=company_id
-    )
-    activity = await _activity_facts_by_company(session, organization_id, now, company_id)  # L6
-    opportunities = [_opportunity_facts(r, last_activity) for r in opportunity_rows]
-    thresholds = await currency_thresholds(  # L7
         session,
         organization_id,
-        None if company_id is None else [o.currency for o in opportunities if o.currency],
+        now,
+        company_id=company_id,
+        company_ids=scope.company_ids if scope.is_set else None,
+        orphan_ids=scope.orphan_ids if scope.is_set else None,
+    )
+    activity, next_company_activity = await _activity_facts_by_company(  # L6
+        session, organization_id, now, company_id, scope
+    )
+    opportunities = [_opportunity_facts(r, last_activity) for r in opportunity_rows]
+    thresholds = await currency_thresholds(  # L7: always over ALL open opportunities
+        session,
+        organization_id,
+        None
+        if company_id is None and not scope.is_set
+        else [o.currency for o in opportunities if o.currency],
     )
 
     opportunities_by_company: dict[uuid.UUID | None, list[rules.OpportunityFacts]] = defaultdict(
@@ -428,16 +556,20 @@ async def load_intelligence_facts(
         )
 
     orphans = tuple(opportunities_by_company.get(None, ()))
-    orphan_ids = {o.id for o in orphans}
+    loaded_orphans = {o.id for o in orphans}
     orphan_signals: dict[uuid.UUID, list[rules.SignalFacts]] = defaultdict(list)
     for signal in signals:
-        if signal.opportunity_id in orphan_ids:
+        if signal.opportunity_id in loaded_orphans:
             orphan_signals[signal.opportunity_id].append(signal)
     return OrganizationFacts(
         contexts=contexts,
         orphan_opportunities=orphans,
         orphan_signals={k: tuple(v) for k, v in orphan_signals.items()},
         thresholds=thresholds,
+        upcoming=UpcomingFacts(
+            next_company_activity_at=next_company_activity,
+            next_opportunity_activity_at=next_opportunity_activity,
+        ),
     )
 
 
