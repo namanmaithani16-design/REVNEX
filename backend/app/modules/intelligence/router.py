@@ -1,4 +1,4 @@
-"""/api/v1/intelligence (Sprint 4E-2): priority-v1 detail endpoints.
+"""/api/v1/intelligence (Sprint 4E-2): priority-v1 detail endpoints; next actions (Sprint 5.2b).
 
 Read-only. Each request evaluates with ONE timezone-aware ``now``. The
 organization comes from the authenticated context (``X-Organization-ID`` +
@@ -11,14 +11,19 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from app.db.session import DbSession
-from app.modules.intelligence import service
-from app.modules.intelligence.schemas import CompanyPriorityRead, OpportunityPriorityRead
+from app.modules.intelligence import next_actions, service
+from app.modules.intelligence.actions import ACTION_CATEGORIES
+from app.modules.intelligence.schemas import (
+    CompanyPriorityRead,
+    NextActionsPage,
+    OpportunityPriorityRead,
+)
 from app.modules.organizations.dependencies import OrganizationContext, require_permission
 from app.modules.organizations.permissions import Permission
-from app.schemas.common import ORG_SCOPED_ERRORS
+from app.schemas.common import ORG_SCOPED_ERRORS, PageParams, page_params
 
 router = APIRouter(prefix="/intelligence", tags=["intelligence"])
 
@@ -63,3 +68,41 @@ async def get_opportunity_priority(
 ) -> OpportunityPriorityRead:
     _require_all(ctx)
     return await service.opportunity_priority(session, ctx, opportunity_id, datetime.now(UTC))
+
+
+@router.get(
+    "/actions",
+    response_model=NextActionsPage,
+    summary="Suggested next actions (priority-v1), ranked across companies and orphan deals",
+    responses={
+        **ORG_SCOPED_ERRORS,
+        422: {"description": "Invalid parameter, e.g. an unsupported action code"},
+    },
+)
+async def list_next_actions(
+    ctx: CompanyCtx,
+    session: DbSession,
+    paging: Annotated[PageParams, Depends(page_params)],
+    owner_user_id: Annotated[
+        uuid.UUID | None,
+        Query(description="Company owner (company actions) / opportunity owner (orphan deals)"),
+    ] = None,
+    code: Annotated[
+        list[str] | None,
+        Query(description=f"Repeatable. One of: {', '.join(ACTION_CATEGORIES)}"),
+    ] = None,
+) -> NextActionsPage:
+    """Read-only suggestions from the STORED priority results: nothing is
+    computed here. Dirty / expired results are included and labelled
+    (``source.freshness``); entities without a usable result are counted in
+    ``not_computed``."""
+    _require_all(ctx)
+    return await next_actions.list_next_actions(
+        session,
+        ctx.organization_id,
+        datetime.now(UTC),
+        page=paging.page,
+        page_size=paging.page_size,
+        owner_user_id=owner_user_id,
+        codes=code,
+    )

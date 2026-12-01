@@ -344,6 +344,58 @@ Automatic signals (Sprint 4D-3, `source = derived`, `model_version = signals-v1`
 
 There is no update endpoint: a signal's facts are immutable. Requests reject unknown fields (`source`, `model_version`, `evidence`, `dedup_key`, `status` → `422`). Errors: `409 invalid_signal_transition` (`details.current_status`), `422 inconsistent_associations` (opportunity of another company), `403 not_record_owner`, `404` for another organization's records. Deleting an opportunity unlinks its signals in the same transaction (`opportunity.deleted` audit metadata: `signals_unlinked`).
 
+## 5f. Next actions (Sprint 5.2)
+
+`GET /intelligence/actions`: the suggested next actions across the organization, ranked. **Read-only suggestions**: REVNEX never executes, schedules or tracks them (no task, due date, completion or dismissal). The actions are the ones the priority worker already **stored** with each priority-v1 result ([priority-worker.md](priority-worker.md)); nothing is computed on request.
+
+**Permission:** `companies:read`, `opportunities:read` **and** `signals:read` (the same rule as the priority endpoints); otherwise `403`. Organization from `X-Organization-ID`; every query is organization-filtered and runs under Row-Level Security.
+
+| Query parameter | Meaning |
+|---|---|
+| `page`, `page_size` | Standard pagination (`page_size` 1–100, default 25) |
+| `owner_user_id` | Company actions: the company's account owner. Actions of opportunities **without a company**: the opportunity's owner |
+| `code` | Repeatable: `?code=update_close_date&code=link_company`. Unknown codes → `422 invalid_action_code` (`details.unsupported`, `details.supported`) |
+
+**Codes and categories** (the priority-v1 action catalog, at most **3 actions per company**):
+
+| `category` | `code` |
+|---|---|
+| `customer_response` | `reply_to_customer` |
+| `deal_hygiene` | `update_close_date`, `confirm_probability`, `set_close_date`, `link_company` |
+| `engagement` | `reengage_account`, `schedule_meeting` |
+| `signals` | `review_signal` |
+| `ownership` | `assign_owner` |
+
+**Response** (`NextActionsPage`): `items`, `total`, `page`, `page_size`, `not_computed`. Each item:
+
+```json
+{
+  "id": "update_close_date:opportunity:3bdda8cc-7619-4df7-ab60-a7aa517fea1c",
+  "code": "update_close_date",
+  "category": "deal_hygiene",
+  "entity_type": "opportunity",
+  "entity_id": "3bdda8cc-7619-4df7-ab60-a7aa517fea1c",
+  "company_id": "b3d3396b-2378-4656-97ba-1ac6eba9fd3b",
+  "company_name": "Acme",
+  "opportunity_name": "Renewal",
+  "text": "Update the expected close date of Renewal",
+  "reason": "The close date (2026-11-21) passed 10 days ago while the deal is still open",
+  "evidence": [{"type": "opportunity", "id": "3bdda8cc-…", "field": "expected_close_date", "value": "2026-11-21"}],
+  "suggestion_only": true,
+  "source": {"type": "company", "tier": "P1", "urgency": "now", "freshness": "current",
+             "refresh_failing": false, "evaluated_at": "…", "valid_until": "…"}
+}
+```
+
+- `id` is stable and derived: `{code}:{entity_type}:{entity_id}`. Dates appear only in `evidence`.
+- `source` is the stored result the action comes from: the company's row, or the row of an **open opportunity without a company**. `source.freshness` is `current`, `dirty` (data changed since; recomputed by the worker soon) or `expired` (past its validity): stale suggestions are listed **and labelled**, never presented as current. `refresh_failing` = recent recalculations failed.
+- `not_computed` = companies and open opportunities without a company that have **no usable result yet** (never computed, no stored row, or computed by an older model): they contribute no actions. It is not affected by `code`, and follows `owner_user_id`.
+- **Order** (deterministic, stable across pages): the source's tier, then urgency; company actions before those of opportunities without a company on a tie; then the source's own stored priority ranking (the same as `sort=priority` on the lists); then the stored order of its actions.
+- Not listed: actions of opportunities that were closed, deleted or linked to a company since the result was stored, and of opportunities that no longer exist.
+- **Limitations:** actions are only as fresh as the worker's last run (without the worker, everything is in `not_computed`); there are no "upcoming follow-up" or revenue-risk actions (no data or rule supports them).
+
+**Frontend:** `getNextActions({ page, page_size, owner_user_id, code: [...] }, signal)` in `frontend/src/services/intelligenceService.ts` (types `NextAction`, `NextActionsPage` in `types/api.ts`). It sends repeated `code=` parameters (axios alone would send `code[]=`, which the API does not read). Errors are thrown like every service: use `getApiError` / `getErrorMessage`.
+
 ## 5a. Integrations (Sprint 3)
 
 All under `/api/v1/integrations`, organization-scoped (`X-Organization-ID`). **No response ever contains an OAuth token.** Full design: [integrations.md](integrations.md).

@@ -10,6 +10,8 @@ default** (`PRIORITY_WORKER_ENABLED=false`).
 > result (`priority` per item, `sort=priority`) with its `freshness`. Only `current`
 > is up to date; `dirty` / `expired` show the last values; `pending`, `missing` and
 > `outdated_model` show none. Without the worker running, nothing becomes current.
+> The stored suggested actions are listed by `GET /intelligence/actions` (Sprint 5.2,
+> read-only; see [api-documentation.md](api-documentation.md) section 5f).
 
 ## 1. What it does
 

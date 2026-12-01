@@ -793,3 +793,54 @@ export interface CompanyListItem extends Company {
 export interface OpportunityListItem extends Opportunity {
   priority: StoredOpportunityPriority | null
 }
+
+// --- next actions (Sprint 5.2; backend intelligence/schemas.py NextAction*) --------------
+
+/** actions.ActionCategory: display groups of the priority-v1 action codes. */
+export type NextActionCategory = 'customer_response' | 'deal_hygiene' | 'engagement' | 'signals' | 'ownership'
+
+/** actions.ActionEntityType (rules.Action.entity_type). */
+export type NextActionEntityType = 'company' | 'opportunity'
+
+/**
+ * NextActionSource: the stored priority result an action comes from (the
+ * company row, or an orphan opportunity's row). Only results WITH metrics
+ * carry actions, so freshness is current / dirty / expired, never the others.
+ */
+export interface NextActionSource {
+  type: NextActionEntityType
+  tier: PriorityTier
+  urgency: UrgencyLevel
+  freshness: Extract<PriorityFreshness, 'current' | 'dirty' | 'expired'>
+  /** The last recompute attempts failed; retries continue with back-off. */
+  refresh_failing: boolean
+  evaluated_at: string
+  valid_until: string
+}
+
+/**
+ * NextActionRead: one read-only suggested action (priority-v1 ACTION_CATALOG).
+ * No due date / status / dismissal exists: dates appear only as evidence.
+ */
+export interface NextAction {
+  /** Stable: {code}:{entity_type}:{entity_id} */
+  id: string
+  code: string
+  category: NextActionCategory
+  entity_type: NextActionEntityType
+  entity_id: string
+  company_id: string | null
+  company_name: string | null
+  opportunity_name: string | null
+  text: string
+  reason: string
+  evidence: PriorityEvidence[]
+  suggestion_only: boolean
+  source: NextActionSource
+}
+
+/** NextActionsPage: GET /intelligence/actions. */
+export interface NextActionsPage extends Page<NextAction> {
+  /** Companies / open orphan opportunities without a usable result yet (no actions from them). */
+  not_computed: number
+}

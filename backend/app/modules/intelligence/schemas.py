@@ -6,13 +6,21 @@ informational only (``suggestion_only`` is always true).
 """
 
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Literal
+from typing import Literal, get_args
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
 from app.modules.intelligence import rules
+from app.modules.intelligence.actions import (
+    ActionCategory,
+    ActionEntityType,
+    action_category,
+    action_id,
+)
+from app.modules.intelligence.models import MAX_VALIDITY_HOURS
+from app.schemas.common import Page
 
 
 class EvidenceRead(BaseModel):
@@ -274,3 +282,89 @@ class StoredCompanyPriorityRead(StoredPriorityRead):
 
 class StoredOpportunityPriorityRead(StoredPriorityRead):
     pass
+
+
+# --- next actions (Sprint 5.2) ----------------------------------------------------------------
+
+# Only results WITH metrics carry actions (pending / missing / outdated_model do not).
+_ACTION_SOURCE_FRESHNESS = frozenset({"current", "dirty", "expired"})
+
+# The exact stored vocabularies: the CHECK constraints of company_priorities /
+# opportunity_priorities allow only rules.TIERS / rules.URGENCY_LEVELS.
+PriorityTier = Literal["P1", "P2", "P3", "none"]
+UrgencyLevel = Literal["now", "soon", "later", "none"]
+if get_args(PriorityTier) != rules.TIERS or get_args(UrgencyLevel) != rules.URGENCY_LEVELS:
+    raise RuntimeError("PriorityTier / UrgencyLevel must equal rules.TIERS / URGENCY_LEVELS")
+
+
+class NextActionSource(BaseModel):
+    """The stored priority result an action comes from: the company row, or an
+    orphan opportunity's row. Its tier / urgency are the ranking context; its
+    freshness says how current the suggestion is (dirty / expired = computed
+    from data that has changed since or expired: shown, but labelled)."""
+
+    type: ActionEntityType = Field(description="company | opportunity (orphan opportunity)")
+    tier: PriorityTier
+    urgency: UrgencyLevel
+    freshness: PriorityFreshness
+    refresh_failing: bool = Field(
+        description="The last recompute attempts failed; retries continue with back-off."
+    )
+    # Never null here: a stored result with metrics (current / dirty / expired)
+    # has every computed column set (CHECK computed_state), timezone-aware, and
+    # evaluated_at < valid_until <= evaluated_at + 24 h (CHECK validity_window).
+    evaluated_at: AwareDatetime
+    valid_until: AwareDatetime
+
+    @field_validator("freshness")
+    @classmethod
+    def _has_metrics(cls, value: str) -> str:
+        if value not in _ACTION_SOURCE_FRESHNESS:
+            raise ValueError("actions come only from current / dirty / expired results")
+        return value
+
+    @model_validator(mode="after")
+    def _validity_window(self) -> "NextActionSource":
+        if not (
+            self.evaluated_at
+            < self.valid_until
+            <= self.evaluated_at + timedelta(hours=MAX_VALIDITY_HOURS)
+        ):
+            raise ValueError("valid_until must be after evaluated_at and at most 24 hours later")
+        return self
+
+
+class NextActionRead(BaseModel):
+    """One suggested next action (priority-v1 ``ACTION_CATALOG``), read-only.
+    No due date: dates appear only as evidence (e.g. an expected close date)."""
+
+    id: str = Field(description="Stable id: {code}:{entity_type}:{entity_id}")
+    code: str
+    category: ActionCategory
+    entity_type: ActionEntityType
+    entity_id: uuid.UUID
+    company_id: uuid.UUID | None
+    company_name: str | None = None
+    opportunity_name: str | None = None
+    text: str
+    reason: str
+    evidence: list[EvidenceRead]
+    suggestion_only: bool = True
+    source: NextActionSource
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "NextActionRead":
+        # Raises for an unknown code; id and category must be the derived ones.
+        if self.category != action_category(self.code):
+            raise ValueError("category does not match the action code")
+        if self.id != action_id(self.code, self.entity_type, self.entity_id):
+            raise ValueError("id must be {code}:{entity_type}:{entity_id}")
+        return self
+
+
+class NextActionsPage(Page[NextActionRead]):
+    not_computed: int = Field(
+        ge=0,
+        description="Companies / orphan opportunities without a usable result yet "
+        "(pending, missing or outdated model): they contribute no actions.",
+    )
