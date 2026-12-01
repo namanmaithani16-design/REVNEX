@@ -72,14 +72,15 @@ function UnknownCurrencyNotice({ summary }: { summary: RevenueSummary }) {
   )
 }
 
-function TopCompanies({ currency, filters }: { currency: string; filters: { closed_from?: string; closed_to?: string } }) {
-  const { data, error } = useApiQuery(
+/** Top companies by pipeline in ONE currency (also used by the Revenue Command Center). */
+export function TopCompanies({ currency, filters }: { currency: string; filters: { closed_from?: string; closed_to?: string } }) {
+  const { data, error, reload } = useApiQuery(
     useCallback(
       (signal: AbortSignal) => getRevenueByCompany({ currency, status: 'open', page_size: 5, ...filters }, signal),
       [currency, filters],
     ),
   )
-  if (error !== null) return <ErrorState error={error} />
+  if (error !== null) return <ErrorState error={error} onRetry={reload} />
   if (!data) return <LoadingBlock label="Loading companies…" />
   if (data.items.length === 0 && data.without_company.count === 0) {
     return <p className="text-sm text-slate-500">No open {currency} pipeline.</p>

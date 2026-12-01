@@ -5,12 +5,10 @@ import { useToast } from '../../app/toastContext'
 import { useApiQuery } from '../../hooks/useApiQuery'
 import { useAuth } from '../../hooks/useAuth'
 import { useMembers } from '../../hooks/useMembers'
-import { formatDate, formatDateTime, memberName } from '../../lib/labels'
+import { formatDate, memberName } from '../../lib/labels'
 import {
   ACTION_LABEL,
   ACTIONS_FROM,
-  AUTO_RESOLVE_REASON,
-  EVENT_LABEL,
   evidenceSummary,
   SEVERITY_TONE,
   STATUS_FILTERS,
@@ -20,8 +18,8 @@ import {
   signalTypeLabel,
 } from '../../lib/signalLabels'
 import { getErrorMessage } from '../../services/apiClient'
-import { changeSignalStatus, listCompanySignals, listSignalEvents, SIGNALS_PAGE_SIZE } from '../../services/signalService'
-import type { BuyingSignal, Member, SignalAction, SignalStatusFilter } from '../../types/api'
+import { changeSignalStatus, listCompanySignals, SIGNALS_PAGE_SIZE } from '../../services/signalService'
+import type { BuyingSignal, SignalAction, SignalStatusFilter } from '../../types/api'
 import { ErrorState } from '../crm/ListStates'
 import { Badge } from '../ui/Badge'
 import { Button } from '../ui/Button'
@@ -31,32 +29,7 @@ import { SelectField, TextAreaField } from '../ui/Field'
 import { Pagination } from '../ui/Pagination'
 import { LoadingBlock } from '../ui/Spinner'
 import { SignalForm } from './SignalForm'
-
-function SignalHistory({ signalId, members }: { signalId: string; members: Member[] | null }) {
-  const { data, error, reload } = useApiQuery(
-    useCallback((signal: AbortSignal) => listSignalEvents(signalId, signal), [signalId]),
-  )
-  if (error !== null) return <ErrorState error={error} onRetry={reload} />
-  if (!data) return <LoadingBlock label="Loading history…" />
-  return (
-    <ol aria-label="Signal history" className="mt-2 space-y-1 border-l border-navy-700 pl-3 text-xs text-slate-400">
-      {data.items.map((event) => (
-        <li key={event.id}>
-          <span className="text-slate-200">{EVENT_LABEL[event.event_type]}</span>
-          {' · '}
-          {formatDateTime(event.created_at)}
-          {event.actor_user_id ? ` · ${memberName(members, event.actor_user_id)}` : ''}
-          {event.reason && <span className="block text-slate-500">“{event.reason}”</span>}
-          {event.event_type === 'auto_resolved' && typeof event.details.reason_code === 'string' && (
-            <span className="block text-slate-500">
-              Because {AUTO_RESOLVE_REASON[event.details.reason_code] ?? 'the rule no longer applies'}
-            </span>
-          )}
-        </li>
-      ))}
-    </ol>
-  )
-}
+import { SignalHistory } from './SignalHistory'
 
 interface PendingAction {
   signal: BuyingSignal

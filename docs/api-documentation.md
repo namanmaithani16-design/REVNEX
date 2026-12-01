@@ -394,7 +394,7 @@ There is no update endpoint: a signal's facts are immutable. Requests reject unk
 - Not listed: actions of opportunities that were closed, deleted or linked to a company since the result was stored, and of opportunities that no longer exist.
 - **Limitations:** actions are only as fresh as the worker's last run (without the worker, everything is in `not_computed`); there are no "upcoming follow-up" or revenue-risk actions (no data or rule supports them).
 
-**Frontend:** `getNextActions({ page, page_size, owner_user_id, code: [...] }, signal)` in `frontend/src/services/intelligenceService.ts` (types `NextAction`, `NextActionsPage` in `types/api.ts`). It sends repeated `code=` parameters (axios alone would send `code[]=`, which the API does not read). Errors are thrown like every service: use `getApiError` / `getErrorMessage`.
+**Frontend:** `getNextActions({ page, page_size, owner_user_id, code: [...] }, signal)` in `frontend/src/services/intelligenceService.ts` (types `NextAction`, `NextActionsPage` in `types/api.ts`). It sends repeated `code=` parameters (axios alone would send `code[]=`, which the API does not read). Errors are thrown like every service: use `getApiError` / `getErrorMessage`. The Revenue Command Center's **Next actions** section (Sprint 5.3c, `components/command-center/NextActionsPanel.tsx`) lists them in the API order, 10 per page, with a category filter (sent as that category's codes, from `lib/actionLabels.ts`, whose copy of the category map is checked against `intelligence/actions.py` by `lib/actionLabels.test.ts`) and the owner filter; there is no freshness filter (the API has none).
 
 ## 5a. Integrations (Sprint 3)
 

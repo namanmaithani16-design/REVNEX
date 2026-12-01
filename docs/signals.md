@@ -133,9 +133,24 @@ opportunity), each signal with its badges, reason, dates, evidence link
 (opens in a new tab, only http/https), the allowed actions (with an optional
 reason) and its history.
 
+Revenue Command Center → **Buying signals** (Sprint 5.3d,
+`frontend/src/components/command-center/SignalsPanel.tsx`): the whole
+organization's signals from `GET /signals`, in the API's order (newest
+observation first), 10 per page, with the status (default active), type,
+severity and source filters, kept in the URL (`signals_*`, cleared on an
+organization switch). **Read-only**: dismiss / resolve / reactivate stay on
+the company page (the list response has no account owner, so
+`signals:update_own` cannot be judged there). Each signal shows the same
+fields as above and its history on demand; the company is a link only with
+`companies:read`. Needs `signals:read` only. There is no owner filter (the API
+has none) and no "companies with signals" count (the API cannot produce one
+without reading every page). The signal types and rule names offered are
+checked against `signals/models.py` by `frontend/src/lib/signalLabels.test.ts`.
+
 ## 9. Limitations
 
-* No organization-wide signals screen yet (the API exists).
+* The organization-wide screen (Command Center, Sprint 5.3d) is read-only and
+  has no owner filter or per-company count (see section 8).
 * No external intent, hiring or funding data sources.
 * A signal keeps the company it was recorded on, even if its opportunity is
   later moved to another company.

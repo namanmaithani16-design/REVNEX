@@ -24,7 +24,7 @@ import { IntegrationDetailPage } from '../pages/integrations/IntegrationDetailPa
 import { IntegrationsPage } from '../pages/integrations/IntegrationsPage'
 import { OAuthCallbackPage } from '../pages/integrations/OAuthCallbackPage'
 import { OnboardingPage } from '../pages/OnboardingPage'
-import { OverviewPage } from '../pages/OverviewPage'
+import { CommandCenterPage } from '../pages/CommandCenterPage'
 import { SettingsPage } from '../pages/settings/SettingsPage'
 import { NAV_ITEMS } from './navigation'
 
@@ -60,7 +60,7 @@ export const routes: RouteObject[] = [
             path: '/',
             element: <AppLayout />,
             children: [
-              { index: true, element: <OverviewPage /> },
+              { index: true, element: <CommandCenterPage /> },
               { path: 'companies', element: <CompaniesPage /> },
               { path: 'companies/new', element: <NewCompanyPage /> },
               { path: 'companies/:companyId', element: <CompanyDetailPage /> },

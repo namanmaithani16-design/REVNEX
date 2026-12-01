@@ -1,12 +1,34 @@
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
+import { fileURLToPath } from 'node:url'
+
+import { searchForWorkspaceRoot } from 'vite'
 import { defineConfig } from 'vitest/config'
+
+// Tests only: the drift tests read backend source files (`?raw`):
+// src/lib/actionLabels.test.ts -> backend/app/modules/intelligence/actions.py,
+// src/lib/signalLabels.test.ts -> backend/app/modules/signals/models.py.
+// Vitest may read exactly those two source-code folders (Vite checks the id
+// WITH its `?raw` query, which a single-file entry never matches). The dev
+// server keeps Vite's default file access (this frontend workspace only).
+const TEST_FS_ALLOW = process.env.VITEST
+  ? {
+      fs: {
+        allow: [
+          searchForWorkspaceRoot(process.cwd()),
+          fileURLToPath(new URL('../backend/app/modules/intelligence', import.meta.url)),
+          fileURLToPath(new URL('../backend/app/modules/signals', import.meta.url)),
+        ],
+      },
+    }
+  : {}
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     port: 5173,
     strictPort: true,
+    ...TEST_FS_ALLOW,
   },
   preview: {
     port: 4173,

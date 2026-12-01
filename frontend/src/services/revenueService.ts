@@ -2,7 +2,7 @@
  * Revenue intelligence API (Sprint 4D-1). Read-only, per currency: the
  * backend never adds different currencies together, and neither does the UI.
  */
-import type { RevenueByCompany, RevenueSummary } from '../types/api'
+import type { PipelineByStage, RevenueByCompany, RevenueSummary } from '../types/api'
 import { apiClient, requestOptions } from './apiClient'
 
 export interface RevenueFilters {
@@ -28,5 +28,11 @@ export async function getRevenueByCompany(
   signal?: AbortSignal,
 ): Promise<RevenueByCompany> {
   const { data } = await apiClient.get<RevenueByCompany>('/revenue/by-company', requestOptions(signal, params(filters)))
+  return data
+}
+
+/** Open pipeline grouped by pipeline / stage label, for ONE currency (never mixed). */
+export async function getRevenueByStage(currency: string, signal?: AbortSignal): Promise<PipelineByStage> {
+  const { data } = await apiClient.get<PipelineByStage>('/revenue/by-stage', requestOptions(signal, { currency }))
   return data
 }

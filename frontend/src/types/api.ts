@@ -542,6 +542,25 @@ export interface CompanyRevenueRow {
   without_amount: number
 }
 
+/** StageRow: open opportunities of one (pipeline, stage label, currency). */
+export interface RevenueStageRow {
+  pipeline: string | null
+  stage: string | null
+  /** null = unknown currency (amount is then null). */
+  currency: string | null
+  count: number
+  with_amount: number
+  /** Exact decimal string; null for an unknown currency. */
+  amount: string | null
+}
+
+/** PipelineByStage: GET /revenue/by-stage (open pipeline; stage labels have no order). */
+export interface PipelineByStage {
+  items: RevenueStageRow[]
+  truncated: boolean
+  totals_note: string
+}
+
 export interface RevenueByCompany {
   currency: string
   status: 'open' | 'won' | 'lost'
@@ -570,6 +589,8 @@ export type SignalStatus = 'active' | 'dismissed' | 'resolved'
 export type SignalEffectiveStatus = SignalStatus | 'expired'
 export type SignalStatusFilter = SignalEffectiveStatus | 'all'
 export type SignalAction = 'dismiss' | 'resolve' | 'reactivate'
+/** manual = entered by a person; derived = detected by a versioned rule from REVNEX data. */
+export type SignalSource = 'manual' | 'derived'
 
 /** A buying signal. Its facts never change; only the lifecycle does. */
 export interface BuyingSignal {
@@ -579,8 +600,8 @@ export interface BuyingSignal {
   company_name: string
   opportunity_id: string | null
   opportunity_name: string | null
-  source: 'manual' | 'derived'
-  /** One of SignalType for manual signals; derived rule names arrive in a later sprint. */
+  source: SignalSource
+  /** One of SignalType for manual signals; a signals-v1 rule name for derived ones (Sprint 4D-3). */
   signal_type: string
   model_version: string | null
   severity: SignalLevel

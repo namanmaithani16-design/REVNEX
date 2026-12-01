@@ -22,7 +22,7 @@ describe('Sidebar', () => {
       .map((link) => link.textContent.replace(/Soon.*$/, '').trim())
 
     expect(labels).toEqual([
-      'Overview',
+      'Command Center',
       'Companies',
       'Leads & Contacts',
       'Activities', // Sprint 4B
@@ -43,7 +43,7 @@ describe('Sidebar', () => {
     const unavailable = NAV_ITEMS.filter((item) => !item.available)
     expect(screen.getAllByText('Soon')).toHaveLength(unavailable.length)
     // Built sections (Sprints 1-3): plain links without a "Soon" badge.
-    for (const name of ['Overview', 'Companies', 'Leads & Contacts', 'Activities', 'Data & Integrations', 'Settings']) {
+    for (const name of ['Command Center', 'Companies', 'Leads & Contacts', 'Activities', 'Data & Integrations', 'Settings']) {
       expect(screen.getByRole('link', { name: new RegExp(`^${name}$`) })).toBeInTheDocument()
     }
     // Unbuilt sections still say when they arrive.
@@ -54,6 +54,6 @@ describe('Sidebar', () => {
   it('highlights the active route', () => {
     renderSidebar('/renewals')
     expect(screen.getByRole('link', { name: /Renewals/ })).toHaveAttribute('aria-current', 'page')
-    expect(screen.getByRole('link', { name: /^Overview$/ })).not.toHaveAttribute('aria-current')
+    expect(screen.getByRole('link', { name: /^Command Center$/ })).not.toHaveAttribute('aria-current')
   })
 })

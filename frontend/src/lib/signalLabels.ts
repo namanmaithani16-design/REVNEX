@@ -1,7 +1,14 @@
 /** Labels and rules for buying signals (Sprint 4D-2). */
 import type { BadgeTone } from '../components/ui/Badge'
 import { formatExactMoney } from './labels'
-import type { BuyingSignalEvent, SignalAction, SignalEffectiveStatus, SignalLevel, SignalType } from '../types/api'
+import type {
+  BuyingSignalEvent,
+  SignalAction,
+  SignalEffectiveStatus,
+  SignalLevel,
+  SignalSource,
+  SignalType,
+} from '../types/api'
 
 export const SIGNAL_TYPES: { value: SignalType; label: string }[] = [
   { value: 'budget_confirmed', label: 'Budget confirmed' },
@@ -37,6 +44,18 @@ export const RULE_LABEL: Record<string, string> = {
   opportunity_probability_increased: 'Probability increased',
   opportunity_value_increased: 'Deal value increased',
 }
+
+/**
+ * Every value the API accepts for `signal_type` (Sprint 5.3d filter): the
+ * manual types, then the automatic rule names. `signalLabels.test.ts` checks
+ * both lists against the backend (`signals/models.py`).
+ */
+export const SIGNAL_TYPE_OPTIONS: { value: string; label: string }[] = [
+  ...SIGNAL_TYPES,
+  ...Object.entries(RULE_LABEL).map(([value, label]) => ({ value, label: `${label} (automatic)` })),
+]
+
+export const SOURCE_LABEL: Record<SignalSource, string> = { manual: 'Manual', derived: 'Automatic' }
 
 export function signalTypeLabel(value: string): string {
   return (

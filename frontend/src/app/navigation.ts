@@ -39,12 +39,12 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     items: [
       {
         key: 'overview',
-        label: 'Overview',
+        label: 'Command Center',
         path: '/',
         icon: LayoutDashboard,
         available: true,
         plannedSprint: 1,
-        description: 'A summary of revenue, customers and platform health.',
+        description: 'Revenue overview, pipeline and workspace health at a glance.',
       },
       {
         key: 'companies',
