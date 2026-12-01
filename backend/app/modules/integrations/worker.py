@@ -262,10 +262,36 @@ class IntegrationWorker:
         tasks.append(asyncio.create_task(self._sweep(stop), name="sweeper"))
         if self.priority is not None:
             tasks.append(asyncio.create_task(self.priority.run(stop), name="priority"))
-        await stop.wait()
+        try:
+            await stop.wait()
+        except asyncio.CancelledError:
+            # Ctrl+C on Windows (no signal handlers) CANCELS this task instead
+            # of setting ``stop``: shut down the same way, THEN propagate, so no
+            # child task still uses Redis / HTTP / the database when the caller
+            # closes them.
+            stop.set()
+            await self._shutdown(tasks, shutdown_grace_seconds)
+            raise
+        await self._shutdown(tasks, shutdown_grace_seconds)
+
+    async def _shutdown(self, tasks: list[asyncio.Task[None]], grace_seconds: float) -> None:
+        """``stop`` is set: let current work finish within the grace period,
+        then cancel what is left. Every child task has finished on return,
+        even if this shutdown is itself cancelled (a second Ctrl+C)."""
         logger.info("Integration worker stopping; letting current jobs finish")
-        _done, pending = await asyncio.wait(tasks, timeout=shutdown_grace_seconds)
-        for task in pending:
-            task.cancel()  # a cancelled sync hands its job back to the queue
-        await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            await asyncio.wait(tasks, timeout=grace_seconds)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()  # a cancelled sync hands its job back to the queue
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for task, result in zip(tasks, results, strict=True):
+                # Cancellation is expected here; a real failure of a child task
+                # must not disappear silently (type only: never the message).
+                if isinstance(result, Exception):
+                    logger.error(
+                        "Worker task failed",
+                        extra={"task": task.get_name(), "error_type": type(result).__name__},
+                    )
         logger.info("Integration worker stopped", extra={"worker_id": self.worker_id})
