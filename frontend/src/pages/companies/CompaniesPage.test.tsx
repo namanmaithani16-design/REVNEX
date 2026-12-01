@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import * as crmService from '../../services/crmService'
 import { makeAuth, membership, renderWithAuth } from '../../test/renderWithAuth'
-import type { Company } from '../../types/api'
+import type { CompanyListItem } from '../../types/api'
 import { CompaniesPage } from './CompaniesPage'
 
 vi.mock('../../services/crmService')
@@ -13,7 +13,9 @@ afterEach(() => {
   vi.resetAllMocks()
 })
 
-const ACME: Company = {
+// priority: null = what the API returns without priority access (Sprint 4E-3b.3).
+const ACME: CompanyListItem = {
+  priority: null,
   id: 'c1',
   organization_id: 'org-1',
   name: 'Acme',

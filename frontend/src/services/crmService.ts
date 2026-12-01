@@ -6,6 +6,7 @@
  */
 import type {
   Company,
+  CompanyListItem,
   CompanyLifecycleStage,
   Contact,
   ContactLifecycleStage,
@@ -33,6 +34,7 @@ export interface ListParams {
   page?: number
   page_size?: number
   q?: string
+  /** A whitelisted field, `-field` for descending; companies and opportunities also accept `priority` / `-priority` (stored ranking, Sprint 4E-3b.3). */
   sort?: string
 }
 
@@ -51,8 +53,8 @@ export type CompanyInput = Partial<
 export async function listCompanies(
   filters: CompanyFilters,
   signal?: AbortSignal,
-): Promise<Page<Company>> {
-  const { data } = await apiClient.get<Page<Company>>('/companies', requestOptions(signal, cleanParams(filters)))
+): Promise<Page<CompanyListItem>> {
+  const { data } = await apiClient.get<Page<CompanyListItem>>('/companies', requestOptions(signal, cleanParams(filters)))
   return data
 }
 

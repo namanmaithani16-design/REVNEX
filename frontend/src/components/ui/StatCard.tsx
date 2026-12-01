@@ -1,16 +1,23 @@
 import type { LucideIcon } from 'lucide-react'
+import type { ReactNode } from 'react'
 
 interface StatCardProps {
   label: string
-  value: number
+  /**
+   * A count (formatted with thousands separators) or an already formatted
+   * string such as an exact money amount (shown as is, never re-parsed).
+   */
+  value: number | string
   icon: LucideIcon
   /** Explains where the number comes from, or why it is empty. */
   hint: string
+  /** Optional extra line below the hint (e.g. a reporting period or a second figure). */
+  footer?: ReactNode
 }
 
 const numberFormat = new Intl.NumberFormat('en-US')
 
-export function StatCard({ label, value, icon: Icon, hint }: StatCardProps) {
+export function StatCard({ label, value, icon: Icon, hint, footer }: StatCardProps) {
   return (
     <article className="rounded-xl border border-navy-700 bg-navy-900/80 p-5 shadow-lg shadow-black/20">
       <div className="flex items-start justify-between gap-3">
@@ -20,9 +27,10 @@ export function StatCard({ label, value, icon: Icon, hint }: StatCardProps) {
         </span>
       </div>
       <p className="mt-3 text-3xl font-semibold tracking-tight text-white tabular-nums">
-        {numberFormat.format(value)}
+        {typeof value === 'number' ? numberFormat.format(value) : value}
       </p>
       <p className="mt-1 text-xs text-slate-500">{hint}</p>
+      {footer !== undefined && <div className="mt-2 text-xs text-slate-400">{footer}</div>}
     </article>
   )
 }

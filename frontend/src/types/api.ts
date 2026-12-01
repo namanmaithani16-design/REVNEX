@@ -622,3 +622,174 @@ export interface BuyingSignalEvent {
   details: Record<string, unknown>
   created_at: string
 }
+
+// --- intelligence (Sprint 4E; backend/app/modules/intelligence/schemas.py) -----------
+
+/** priority-v1 vocabularies (rules.TIERS, URGENCY_LEVELS, ...). */
+export type PriorityTier = 'P1' | 'P2' | 'P3' | 'none'
+export type UrgencyLevel = 'now' | 'soon' | 'later' | 'none'
+export type ImportanceLevel = 'high' | 'medium' | 'low' | 'unknown' | 'none'
+export type EngagementLevel = 'high' | 'medium' | 'low' | 'insufficient' | 'unknown'
+export type ConfidenceLevel = 'high' | 'medium' | 'low'
+
+/** EvidenceRead */
+export interface PriorityEvidence {
+  /** opportunity | signal | snapshot | company */
+  type: string
+  id: string
+  field: string | null
+  value: string | null
+}
+
+/** ReasonRead */
+export interface PriorityReason {
+  code: string
+  dimension: string
+  level: string
+  text: string
+  evidence: PriorityEvidence[]
+  observed_at: string | null
+  /** manual | derived for signal reasons */
+  source: string | null
+  signal_type: string | null
+  /** false = context only, does not set the level */
+  contributes: boolean
+  /** Missing commercial inputs, e.g. amount_unknown, probability_unknown */
+  incomplete: string[]
+}
+
+/** DimensionRead (urgency / importance) */
+export interface PriorityDimension<L extends string = string> {
+  level: L
+  reasons: PriorityReason[]
+  notes: string[]
+}
+
+/** FreshEngagementRead: engagement-v1 computed now (detail endpoints only). */
+export interface FreshEngagement {
+  status: string
+  score: number | null
+  category: string | null
+  computed_at: string
+}
+
+/** EngagementRead */
+export interface PriorityEngagement {
+  level: EngagementLevel
+  score: number | null
+  rising: boolean
+  possibly_stale: boolean
+  /** true = lifts the tier to at least P3 */
+  floor: boolean
+  reasons: PriorityReason[]
+  notes: string[]
+  fresh: FreshEngagement | null
+}
+
+/** ConfidenceRead */
+export interface PriorityConfidence {
+  level: ConfidenceLevel
+  notes: string[]
+}
+
+/** ActionRead: a suggestion; REVNEX never executes it. */
+export interface PriorityAction {
+  code: string
+  entity_type: string
+  entity_id: string
+  company_id: string | null
+  text: string
+  reason: string
+  evidence: PriorityEvidence[]
+  suggestion_only: boolean
+}
+
+/** OpportunitySummaryRead */
+export interface OpportunityPrioritySummary {
+  opportunity_id: string
+  name: string
+  tier: PriorityTier
+  urgency: UrgencyLevel
+  importance: ImportanceLevel
+  confidence: ConfidenceLevel
+}
+
+/** CompanyPriorityRead: GET /intelligence/companies/{id} (evaluated live). */
+export interface CompanyPriority {
+  company_id: string
+  name: string
+  model_version: string
+  evaluated_at: string
+  tier: PriorityTier
+  urgency: PriorityDimension<UrgencyLevel>
+  importance: PriorityDimension<ImportanceLevel>
+  engagement: PriorityEngagement
+  confidence: PriorityConfidence
+  actions: PriorityAction[]
+  latest_fact_at: string | null
+  /** Its open opportunities, in priority order. */
+  opportunities: OpportunityPrioritySummary[]
+}
+
+/** OpportunityPriorityRead: GET /intelligence/opportunities/{id} (evaluated live; 409 when closed). */
+export interface OpportunityPriority {
+  opportunity_id: string
+  company_id: string | null
+  name: string
+  model_version: string
+  evaluated_at: string
+  tier: PriorityTier
+  urgency: PriorityDimension<UrgencyLevel>
+  importance: PriorityDimension<ImportanceLevel>
+  /** The company's engagement (inherited). */
+  engagement: PriorityEngagement
+  confidence: PriorityConfidence
+  actions: PriorityAction[]
+  days_overdue: number
+  expected_close_date: string | null
+  /** Decimal serialized as a string. */
+  probability: string | null
+  latest_fact_at: string | null
+}
+
+/**
+ * Freshness of a STORED priority (Sprint 4E-3b.3). Only `current` is up to
+ * date; `dirty` / `expired` carry the LAST stored metrics; `pending`,
+ * `missing` and `outdated_model` carry none.
+ */
+export type PriorityFreshness = 'current' | 'dirty' | 'expired' | 'pending' | 'outdated_model' | 'missing'
+
+/** StoredPriorityRead. `refresh_failing` is independent of `freshness`. */
+export interface StoredPriority {
+  freshness: PriorityFreshness
+  /** The last recompute attempts failed; retries continue with back-off. */
+  refresh_failing: boolean
+  evaluated_at: string | null
+  valid_until: string | null
+  tier: PriorityTier | null
+  urgency: UrgencyLevel | null
+  importance: ImportanceLevel | null
+  confidence: ConfidenceLevel | null
+}
+
+/** StoredCompanyPriorityRead */
+export interface StoredCompanyPriority extends StoredPriority {
+  engagement_level: EngagementLevel | null
+  engagement_score: number | null
+}
+
+/** StoredOpportunityPriorityRead */
+export type StoredOpportunityPriority = StoredPriority
+
+/**
+ * CompanyListItem (GET /companies): the company plus its stored priority;
+ * null without read access to companies + opportunities + signals.
+ */
+export interface CompanyListItem extends Company {
+  priority: StoredCompanyPriority | null
+}
+
+/** OpportunityListItem (GET /opportunities): null for closed opportunities and without access. */
+export interface OpportunityListItem extends Opportunity {
+  priority: StoredOpportunityPriority | null
+}
