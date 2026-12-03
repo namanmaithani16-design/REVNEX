@@ -9,17 +9,27 @@ import { ErrorState } from '../crm/ListStates'
 import { BarList } from '../ui/BarList'
 import { EmptyState } from '../ui/EmptyState'
 import { Panel } from '../ui/Panel'
-import { PanelSkeleton } from './PanelSkeleton'
+import { StageListSkeleton } from './LayoutSkeletons'
 
 /** Open pipeline by pipeline / stage label, for ONE currency (GET /revenue/by-stage). */
 export function PipelineByStagePanel({ currency }: { currency: string }) {
+  return (
+    <Panel headingLevel={3} title="Open pipeline by stage" icon={Layers} className="lg:col-span-2">
+      {/* Keyed by currency: another currency starts from placeholders, never from the
+          previous currency's answer (which would read "No open … pipeline"). */}
+      <StageList key={currency} currency={currency} />
+    </Panel>
+  )
+}
+
+function StageList({ currency }: { currency: string }) {
   const { data, error, reload } = useApiQuery(
     useCallback((signal: AbortSignal) => getRevenueByStage(currency, signal), [currency]),
   )
   return (
-    <Panel title="Open pipeline by stage" icon={Layers} className="lg:col-span-2">
+    <>
       {error !== null && <ErrorState error={error} onRetry={reload} />}
-      {error === null && !data && <PanelSkeleton label="Loading pipeline by stage…" rows={4} />}
+      {error === null && !data && <StageListSkeleton />}
       {data && (
         <>
           <BarList
@@ -55,9 +65,9 @@ export function PipelineByStagePanel({ currency }: { currency: string }) {
               Only the largest stages are listed; the KPIs above include every open deal.
             </p>
           )}
-          <p className="mt-3 text-xs text-slate-500">Stage labels are shown as stored; they have no order.</p>
+          <p className="mt-3 text-xs text-slate-400">Stage labels are shown as stored; they have no order.</p>
         </>
       )}
-    </Panel>
+    </>
   )
 }

@@ -3,7 +3,6 @@ import { useCallback } from 'react'
 
 import { useApiQuery } from '../../hooks/useApiQuery'
 import { useAuth } from '../../hooks/useAuth'
-import { useMembers } from '../../hooks/useMembers'
 import { useSignalFilters } from '../../hooks/useSignalFilters'
 import { LEVELS, SIGNAL_TYPE_OPTIONS, SOURCE_LABEL, STATUS_FILTERS, STATUS_LABEL } from '../../lib/signalLabels'
 import {
@@ -35,8 +34,11 @@ function countText(total: number, status: SignalStatusFilter): string {
 
 function Filters({ filters, setFilters }: { filters: SignalFilters; setFilters: (changes: Partial<SignalFilters>) => void }) {
   return (
-    <div className="mb-1 flex flex-wrap items-end gap-3">
-      <div className="w-36">
+    // A grid, so no single filter wraps onto a row of its own: 1 column on phones,
+    // 2 x 2 from sm (tablets), all 4 in one row from lg. Each select fills its cell
+    // (the Type select shrinks with it).
+    <div data-testid="signal-filters" className="mb-1 grid grid-cols-1 items-end gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div>
         <SelectField
           label="Status"
           value={filters.status}
@@ -46,7 +48,7 @@ function Filters({ filters, setFilters }: { filters: SignalFilters; setFilters: 
           options={STATUS_FILTERS}
         />
       </div>
-      <div className="w-60">
+      <div>
         <SelectField
           label="Type"
           value={filters.type ?? ALL}
@@ -56,7 +58,7 @@ function Filters({ filters, setFilters }: { filters: SignalFilters; setFilters: 
           options={[{ value: ALL, label: 'All types' }, ...SIGNAL_TYPE_OPTIONS]}
         />
       </div>
-      <div className="w-36">
+      <div>
         <SelectField
           label="Severity"
           value={filters.severity ?? ALL}
@@ -66,7 +68,7 @@ function Filters({ filters, setFilters }: { filters: SignalFilters; setFilters: 
           options={[{ value: ALL, label: 'All severities' }, ...LEVELS]}
         />
       </div>
-      <div className="w-36">
+      <div>
         <SelectField
           label="Source"
           value={filters.source ?? ALL}
@@ -169,13 +171,18 @@ function SignalsPanelBody({ members }: { members: Member[] | null }) {
   }
 
   return (
-    <Panel
+    <Panel headingLevel={3}
       title="Signals"
       icon={Radar}
-      action={data && error === null ? <span className="text-xs text-slate-400">{countText(data.total, status)}</span> : null}
+      action={
+        // Always mounted, so screen readers announce the new count after a filter change.
+        <span aria-live="polite" className="text-xs text-slate-400">
+          {data && error === null ? countText(data.total, status) : ''}
+        </span>
+      }
     >
       <Filters filters={filters} setFilters={setFilters} />
-      <p className="mb-3 text-xs text-slate-500">
+      <p className="mb-3 text-xs text-slate-400">
         Newest observation first. {OWNER_NOTE} Dismiss, resolve or reactivate a signal on its company page.
       </p>
 
@@ -214,19 +221,13 @@ function SignalsPanelBody({ members }: { members: Member[] | null }) {
   )
 }
 
-/** Member names for the history, loaded only with members:read. */
-function SignalsPanelWithMembers() {
-  const members = useMembers().data
-  return <SignalsPanelBody members={members} />
-}
-
 /**
  * Buying signals of the whole organization (Sprint 5.3d): GET /signals in
  * the API's order (newest observation first), 10 per page, with the status /
  * type / severity / source filters the API supports. Read-only. The caller
  * renders it only with signals:read.
  */
-export function SignalsPanel() {
-  const { can } = useAuth()
-  return can('members:read') ? <SignalsPanelWithMembers /> : <SignalsPanelBody members={null} />
+export function SignalsPanel({ members }: { members: Member[] | null }) {
+  // `members`: the page's ONE member list (null without members:read), for names in the history.
+  return <SignalsPanelBody members={members} />
 }

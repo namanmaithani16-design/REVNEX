@@ -8,6 +8,7 @@ import { getRevenueByCompany, getRevenueSummary } from '../../services/revenueSe
 import type { CurrencyRevenue, RevenueSummary } from '../../types/api'
 import { ErrorState } from '../crm/ListStates'
 import { SelectField } from '../ui/Field'
+import { CompanyListSkeleton } from '../command-center/LayoutSkeletons'
 import { LoadingBlock } from '../ui/Spinner'
 
 /** "1 opportunity" / "3 open opportunities" (plural() only appends an s). */
@@ -72,8 +73,22 @@ function UnknownCurrencyNotice({ summary }: { summary: RevenueSummary }) {
   )
 }
 
-/** Top companies by pipeline in ONE currency (also used by the Revenue Command Center). */
-export function TopCompanies({ currency, filters }: { currency: string; filters: { closed_from?: string; closed_to?: string } }) {
+interface TopCompaniesProps {
+  currency: string
+  filters: { closed_from?: string; closed_to?: string }
+}
+
+/**
+ * Top companies by pipeline in ONE currency (also used by the Revenue Command
+ * Center). Keyed by what it shows: another currency or period starts from
+ * placeholders, so an amount is never formatted in another currency.
+ */
+export function TopCompanies({ currency, filters }: TopCompaniesProps) {
+  const key = [currency, filters.closed_from ?? '', filters.closed_to ?? ''].join('|')
+  return <TopCompaniesList key={key} currency={currency} filters={filters} />
+}
+
+function TopCompaniesList({ currency, filters }: TopCompaniesProps) {
   const { data, error, reload } = useApiQuery(
     useCallback(
       (signal: AbortSignal) => getRevenueByCompany({ currency, status: 'open', page_size: 5, ...filters }, signal),
@@ -81,7 +96,8 @@ export function TopCompanies({ currency, filters }: { currency: string; filters:
     ),
   )
   if (error !== null) return <ErrorState error={error} onRetry={reload} />
-  if (!data) return <LoadingBlock label="Loading companies…" />
+  // Five row-shaped placeholders, the shape of the loaded list (no layout jump).
+  if (!data) return <CompanyListSkeleton />
   if (data.items.length === 0 && data.without_company.count === 0) {
     return <p className="text-sm text-slate-500">No open {currency} pipeline.</p>
   }
@@ -115,7 +131,7 @@ export function RevenuePanel({ companyId, showTopCompanies = false }: { companyI
   const [period, setPeriod] = useState<RevenuePeriodKey>('all')
   const [topCurrency, setTopCurrency] = useState<string | null>(null)
   const [filters, setFilters] = useState(() => periodDates('all'))
-  const { data, error, reload } = useApiQuery(
+  const { data, error, isLoading, reload } = useApiQuery(
     useCallback((signal: AbortSignal) => getRevenueSummary({ ...filters, company_id: companyId }, signal), [filters, companyId]),
   )
 
@@ -142,7 +158,10 @@ export function RevenuePanel({ companyId, showTopCompanies = false }: { companyI
           options={PERIOD_OPTIONS}
         />
       </div>
-      {empty ? (
+      {/* While another period (or company) loads, `data` is the PREVIOUS answer: show no figures. */}
+      {isLoading ? (
+        <LoadingBlock label="Loading revenue…" />
+      ) : empty ? (
         <p className="text-sm text-slate-500">No opportunities yet. Revenue figures appear here once deals are added or synced.</p>
       ) : (
         <>

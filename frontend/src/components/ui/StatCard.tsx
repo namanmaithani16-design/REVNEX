@@ -26,7 +26,9 @@ export function StatCard({ label, value, icon: Icon, hint, footer }: StatCardPro
           <Icon aria-hidden="true" className="size-4 text-blue-300" />
         </span>
       </div>
-      <p className="mt-3 text-3xl font-semibold tracking-tight text-white tabular-nums">
+      {/* Exact amounts can be long ("$12,345,678.90"): text-3xl only where a card is
+          wide enough (4 columns from 2xl), and a long value wraps instead of overflowing. */}
+      <p className="mt-3 text-2xl font-semibold tracking-tight text-white tabular-nums [overflow-wrap:anywhere] 2xl:text-3xl">
         {typeof value === 'number' ? numberFormat.format(value) : value}
       </p>
       <p className="mt-1 text-xs text-slate-500">{hint}</p>

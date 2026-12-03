@@ -26,7 +26,7 @@ export function ComingSoonPage({ item }: { item: NavItem }) {
           to="/"
           className="mt-6 rounded-lg bg-gradient-to-r from-blue-600 to-violet-600 px-4 py-2 text-sm font-medium text-white shadow-md shadow-violet-950/40 hover:from-blue-500 hover:to-violet-500"
         >
-          Back to Overview
+          Back to Command Center
         </Link>
       </div>
     </>

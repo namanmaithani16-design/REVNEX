@@ -8,7 +8,7 @@ import { Sidebar } from './Sidebar'
 function renderSidebar(path = '/') {
   return render(
     <MemoryRouter initialEntries={[path]}>
-      <Sidebar open onClose={vi.fn()} />
+      <Sidebar open={false} onClose={vi.fn()} triggerRef={{ current: null }} />
     </MemoryRouter>,
   )
 }

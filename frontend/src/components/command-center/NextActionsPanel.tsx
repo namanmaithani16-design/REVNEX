@@ -3,14 +3,13 @@ import { useCallback } from 'react'
 
 import { useApiQuery } from '../../hooks/useApiQuery'
 import { useAuth } from '../../hooks/useAuth'
-import { useMembers } from '../../hooks/useMembers'
 import { useNextActionsFilters } from '../../hooks/useNextActionsFilters'
 import { ACTION_CATEGORY_LABELS, ACTION_CATEGORY_ORDER, codesForCategory, isActionCategory } from '../../lib/actionLabels'
 import { fullName, plural } from '../../lib/labels'
 import { NEXT_ACTIONS_PAGE_SIZE, OWNER_ME, ownerUserId } from '../../lib/nextActionsFilters'
 import { getApiError, getErrorStatus } from '../../services/apiClient'
 import { getNextActions } from '../../services/intelligenceService'
-import type { NextActionsPage } from '../../types/api'
+import type { Member, NextActionsPage } from '../../types/api'
 import { ErrorState } from '../crm/ListStates'
 import { Button } from '../ui/Button'
 import { EmptyState } from '../ui/EmptyState'
@@ -58,9 +57,16 @@ function OwnerSelect({ value, options, onChange }: { value: string | null; optio
 }
 
 /** Owner picker with the organization's members (needs members:read). */
-function MemberOwnerSelect({ value, onChange }: { value: string | null; onChange: (v: string) => void }) {
+function MemberOwnerSelect({
+  value,
+  members,
+  onChange,
+}: {
+  value: string | null
+  members: Member[]
+  onChange: (v: string) => void
+}) {
   const { user } = useAuth()
-  const members = useMembers().data ?? []
   const options = members
     .filter((member) => member.status === 'active' && member.user_id !== user?.id)
     .map((member) => ({ value: member.user_id, label: fullName(member) || member.email }))
@@ -141,7 +147,7 @@ function EmptyList({
  * dismisses or executes them. The caller renders this only with read access
  * to companies, opportunities and signals.
  */
-export function NextActionsPanel() {
+export function NextActionsPanel({ members }: { members: Member[] | null }) {
   const { user, can } = useAuth()
   const { filters, setFilters } = useNextActionsFilters()
   const { category, owner, page } = filters
@@ -175,12 +181,17 @@ export function NextActionsPanel() {
   }
 
   return (
-    <Panel
+    <Panel headingLevel={3}
       title="Suggestions"
       icon={ListChecks}
-      action={data && error === null ? <span className="text-xs text-slate-400">{plural(data.total, 'suggestion')}</span> : null}
+      action={
+        // Always mounted, so screen readers announce the new count after a filter change.
+        <span aria-live="polite" className="text-xs text-slate-400">
+          {data && error === null ? plural(data.total, 'suggestion') : ''}
+        </span>
+      }
     >
-      <p className="mb-3 text-xs text-slate-500">Suggestions only: REVNEX doesn't track, complete or carry them out.</p>
+      <p className="mb-3 text-xs text-slate-400">Suggestions only: REVNEX doesn't track, complete or carry them out.</p>
       <div className="mb-1 flex flex-wrap items-end gap-3">
         <div className="w-52">
           <SelectField
@@ -196,12 +207,12 @@ export function NextActionsPanel() {
           />
         </div>
         {can('members:read') ? (
-          <MemberOwnerSelect value={owner} onChange={changeOwner} />
+          <MemberOwnerSelect value={owner} members={members ?? []} onChange={changeOwner} />
         ) : (
           <OwnerSelect value={owner} options={[]} onChange={changeOwner} />
         )}
       </div>
-      <p className="mb-3 text-xs text-slate-500">{OWNER_SEMANTICS}</p>
+      <p className="mb-3 text-xs text-slate-400">{OWNER_SEMANTICS}</p>
 
       {error !== null && <ListError error={error} onRetry={reload} onClear={clear} />}
       {error === null && !data && <PanelSkeleton label="Loading next actions…" rows={4} />}
@@ -235,7 +246,7 @@ export function NextActionsPanel() {
         </div>
       )}
       {error === null && data && data.not_computed > 0 && data.items.length > 0 && (
-        <p className="mt-6 text-xs text-slate-500">
+        <p className="mt-6 text-xs text-slate-400">
           {notComputedText(data.not_computed)} {data.not_computed === 1 ? 'has' : 'have'} no
           computed priority yet, so {data.not_computed === 1 ? 'it contributes' : 'they contribute'} no suggestions here.
         </p>

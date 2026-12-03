@@ -113,7 +113,7 @@ describe('PriorityOpportunitiesPanel', () => {
 
   it('without priority access: NO list or company-name request, and says which access is needed', () => {
     renderWithAuth(<PriorityOpportunitiesPanel actions={shared({ enabled: false })} canPriority={false} />)
-    expect(screen.getByText('Priority needs more access')).toBeInTheDocument()
+    expect(screen.getByText('Not available for your role')).toBeInTheDocument()
     expect(screen.getByText(/need read access to companies, opportunities and signals/)).toBeInTheDocument()
     expect(opportunityService.listOpportunities).not.toHaveBeenCalled()
     expect(crmService.listCompanies).not.toHaveBeenCalled()
@@ -135,5 +135,13 @@ describe('PriorityOpportunitiesPanel', () => {
     vi.mocked(opportunityService.listOpportunities).mockResolvedValue(pageOf([]))
     renderWithAuth(<PriorityOpportunitiesPanel actions={shared()} canPriority />)
     expect(await screen.findByText('No open opportunities')).toBeInTheDocument()
+  })
+
+  it('while loading, reserves eight priority-row placeholders (the number of rows shown)', () => {
+    vi.mocked(opportunityService.listOpportunities).mockReturnValue(new Promise(() => undefined))
+    renderWithAuth(<PriorityOpportunitiesPanel actions={shared()} canPriority />)
+    const loading = screen.getByRole('status', { name: 'Loading priority opportunities…' })
+    expect(within(loading).getAllByTestId('priority-row-placeholder')).toHaveLength(8)
+    expect(opportunityService.listOpportunities).toHaveBeenCalledTimes(1)
   })
 })

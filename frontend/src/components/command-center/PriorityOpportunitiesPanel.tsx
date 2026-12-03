@@ -12,7 +12,7 @@ import { ErrorState } from '../crm/ListStates'
 import { Badge } from '../ui/Badge'
 import { EmptyState } from '../ui/EmptyState'
 import { Panel } from '../ui/Panel'
-import { PanelSkeleton } from './PanelSkeleton'
+import { PriorityRowsSkeleton } from './LayoutSkeletons'
 import { PRIORITY_ROWS } from './PriorityAccountsPanel'
 import { ActionsFootnote, PriorityAccessRequired, SuggestionsChip, type SharedActions } from './priorityPanelParts'
 import { PriorityMetrics } from './PriorityMetrics'
@@ -68,7 +68,7 @@ function DealRow({
         )}
         <span className="text-sm text-slate-200 tabular-nums">{amountText(deal)}</span>
       </div>
-      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
+      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400">
         <CompanyCell deal={deal} names={names} />
         <span>· {deal.stage ?? 'No stage'}</span>
         <span>
@@ -99,9 +99,9 @@ function PriorityOpportunitiesList({ actions }: { actions: SharedActions }) {
   const todayIso = today()
 
   return (
-    <Panel title="Priority opportunities" icon={Target}>
+    <Panel headingLevel={3} title="Priority opportunities" icon={Target}>
       {error !== null && <ErrorState error={error} onRetry={reload} />}
-      {error === null && !data && <PanelSkeleton label="Loading priority opportunities…" rows={4} />}
+      {error === null && !data && <PriorityRowsSkeleton label="Loading priority opportunities…" rows={PRIORITY_ROWS} />}
       {data?.items.length === 0 && (
         <EmptyState icon={Target} title="No open opportunities" description="Open deals are ranked here by priority." />
       )}

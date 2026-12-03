@@ -36,9 +36,12 @@ export function BarList({
         // A non-zero value always gets a visible sliver; zero gets no bar.
         const width = share > 0 ? Math.max(share * 100, 2) : 0
         const text = (
-          <span className="flex items-baseline justify-between gap-3 text-sm">
-            <span className="truncate text-slate-300">{item.label}</span>
-            <span className="shrink-0 text-slate-200 tabular-nums">{item.display}</span>
+          // The label keeps at least 8rem; when the value does not fit beside it (a
+          // narrow panel or phone), the value moves to its own line instead of
+          // squeezing the label to "…".
+          <span className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-sm">
+            <span className="min-w-0 flex-[1_0_8rem] truncate text-slate-300">{item.label}</span>
+            <span className="ml-auto text-right text-slate-200 tabular-nums [overflow-wrap:anywhere]">{item.display}</span>
           </span>
         )
         return (

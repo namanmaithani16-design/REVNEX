@@ -3,7 +3,6 @@ import { useCallback } from 'react'
 import { Link } from 'react-router'
 
 import { useApiQuery } from '../../hooks/useApiQuery'
-import { useMembers } from '../../hooks/useMembers'
 import { fullName } from '../../lib/labels'
 import { companyActions } from '../../lib/priorityActions'
 import { listCompanies } from '../../services/crmService'
@@ -11,7 +10,7 @@ import type { CompanyListItem, Member } from '../../types/api'
 import { ErrorState } from '../crm/ListStates'
 import { EmptyState } from '../ui/EmptyState'
 import { Panel } from '../ui/Panel'
-import { PanelSkeleton } from './PanelSkeleton'
+import { PriorityRowsSkeleton } from './LayoutSkeletons'
 import { ActionsFootnote, PriorityAccessRequired, SuggestionsChip, type SharedActions } from './priorityPanelParts'
 import { PriorityMetrics } from './PriorityMetrics'
 import { PriorityWhy } from './PriorityWhy'
@@ -44,7 +43,7 @@ function AccountRow({
         <Link to={`/companies/${company.id}`} className="truncate font-medium text-slate-100 hover:text-blue-300">
           {company.name}
         </Link>
-        {owner && <span className="text-xs text-slate-500">{owner}</span>}
+        {owner && <span className="text-xs text-slate-400">{owner}</span>}
       </div>
       <div className="mt-1">
         <PriorityMetrics priority={company.priority} />
@@ -56,14 +55,13 @@ function AccountRow({
 }
 
 /** The priority-sorted list; rendered only with companies + opportunities + signals read. */
-function PriorityAccountsList({ actions }: { actions: SharedActions }) {
+function PriorityAccountsList({ actions, members }: { actions: SharedActions; members: Member[] | null }) {
   const { data, error, reload } = useApiQuery(
     useCallback((signal: AbortSignal) => listCompanies({ sort: 'priority', page_size: PRIORITY_ROWS }, signal), []),
   )
-  const members = useMembers().data
 
   return (
-    <Panel
+    <Panel headingLevel={3}
       title="Priority accounts"
       icon={Crown}
       action={
@@ -73,14 +71,14 @@ function PriorityAccountsList({ actions }: { actions: SharedActions }) {
       }
     >
       {error !== null && <ErrorState error={error} onRetry={reload} />}
-      {error === null && !data && <PanelSkeleton label="Loading priority accounts…" rows={4} />}
+      {error === null && !data && <PriorityRowsSkeleton label="Loading priority accounts…" rows={PRIORITY_ROWS} />}
       {data?.items.length === 0 && (
         <EmptyState icon={Building2} title="No companies yet" description="Companies you add are ranked here by priority." />
       )}
       {data && data.items.length > 0 && (
         <>
           {data.items.every((company) => (company.priority?.tier ?? null) === null) && (
-            <p className="mb-2 text-xs text-slate-500">
+            <p className="mb-2 text-xs text-slate-400">
               Priorities are not computed yet: the priority worker computes them, and nothing is ranked until then.
             </p>
           )}
@@ -109,11 +107,14 @@ function PriorityAccountsList({ actions }: { actions: SharedActions }) {
 export function PriorityAccountsPanel({
   actions,
   canPriority,
+  members,
 }: {
   actions: SharedActions
   /** May read companies + opportunities + signals (stored priority, live "Why?"). */
   canPriority: boolean
+  /** The page's ONE member list (null without members:read or while loading): owners are named only from it. */
+  members: Member[] | null
 }) {
   if (!canPriority) return <PriorityAccessRequired title="Priority accounts" icon={Crown} />
-  return <PriorityAccountsList actions={actions} />
+  return <PriorityAccountsList actions={actions} members={members} />
 }

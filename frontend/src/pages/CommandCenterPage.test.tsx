@@ -1,4 +1,5 @@
 import { render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import { MemoryRouter, useLocation } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -141,10 +142,12 @@ describe('CommandCenterPage', () => {
     renderPage(['companies:read', 'leads:read'])
     // Revenue and (since 5.3b) priority opportunities both need opportunities:read;
     // Next actions (5.3c) needs companies + opportunities + signals; buying signals (5.3d) signals:read.
-    expect(await screen.findAllByText('Not available for your role')).toHaveLength(4)
+    // Since 5.3e every permission state uses this title: + priority accounts (no priority access)
+    // and recent activity (no audit:read).
+    expect(await screen.findAllByText('Not available for your role')).toHaveLength(6)
     expect(screen.getByRole('region', { name: 'Revenue overview' })).toHaveTextContent('Not available for your role')
     expect(revenueService.getRevenueSummary).not.toHaveBeenCalled()
-    expect(screen.getByText('Visible to owners and admins')).toBeInTheDocument() // no audit:read
+    expect(screen.getByText("The organization's activity log is shown to owners and admins.")).toBeInTheDocument() // no audit:read
   })
 
   it('shows an honest empty state when no deal has a currency', async () => {
@@ -184,7 +187,8 @@ describe('CommandCenterPage', () => {
 
   it('sends no priority or actions requests without the permissions', async () => {
     renderPage(['leads:read'])
-    expect(await screen.findAllByText('Not available for your role')).toHaveLength(5) // revenue, accounts, deals, next actions, signals
+    // revenue, accounts, deals, next actions, signals, recent activity (unified titles since 5.3e)
+    expect(await screen.findAllByText('Not available for your role')).toHaveLength(6)
     expect(crmService.listCompanies).not.toHaveBeenCalled()
     expect(opportunityService.listOpportunities).not.toHaveBeenCalled()
     expect(intelligenceService.getNextActions).not.toHaveBeenCalled()
@@ -204,8 +208,8 @@ describe('CommandCenterPage', () => {
     renderPage(['companies:read', 'opportunities:read', 'leads:read'])
     const accounts = screen.getByRole('region', { name: 'Priority accounts' })
     const deals = screen.getByRole('region', { name: 'Priority opportunities' })
-    expect(within(accounts).getByText('Priority needs more access')).toBeInTheDocument()
-    expect(within(deals).getByText('Priority needs more access')).toBeInTheDocument()
+    expect(within(accounts).getByText('Not available for your role')).toBeInTheDocument()
+    expect(within(deals).getByText('Not available for your role')).toBeInTheDocument()
     expect(within(accounts).getByText(/companies, opportunities and signals/)).toBeInTheDocument()
     // Revenue (opportunities:read) still loads.
     expect(await screen.findByRole('region', { name: 'Revenue KPIs in EUR' })).toBeInTheDocument()
@@ -217,7 +221,7 @@ describe('CommandCenterPage', () => {
   it('without opportunities:read: no priority-sorted request either', async () => {
     renderPage(['companies:read', 'signals:read', 'leads:read'])
     const accounts = screen.getByRole('region', { name: 'Priority accounts' })
-    expect(within(accounts).getByText('Priority needs more access')).toBeInTheDocument()
+    expect(within(accounts).getByText('Not available for your role')).toBeInTheDocument()
     const deals = screen.getByRole('region', { name: 'Priority opportunities' })
     expect(within(deals).getByText('Not available for your role')).toBeInTheDocument()
     // Signals (signals:read) still load.
@@ -284,6 +288,93 @@ describe('CommandCenterPage', () => {
     const section = screen.getByRole('region', { name: 'Buying signals' })
     expect(await within(section).findByText('Not available for your role')).toBeInTheDocument()
     expect(signalService.listSignals).not.toHaveBeenCalled()
+  })
+
+  it('has a heading outline: one h1, an h2 per section, h3 panels inside', async () => {
+    renderPage()
+    expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1)
+    for (const name of ['Revenue overview', 'Priorities', 'Next actions', 'Buying signals', 'Workspace']) {
+      expect(screen.getByRole('heading', { level: 2, name })).toBeInTheDocument()
+    }
+    for (const name of ['Priority accounts', 'Priority opportunities', 'Suggestions', 'Signals', 'Recent Activity']) {
+      expect(screen.getByRole('heading', { level: 3, name })).toBeInTheDocument()
+    }
+    // The loading layout shows the same panel heading; wait for the LOADED panel (its data) first.
+    expect(await screen.findByText('Sales · Proposal')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 3, name: 'Open pipeline by stage' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { level: 2, name: 'Priority accounts' })).not.toBeInTheDocument()
+  })
+
+  it('announces result counts politely after filter changes', async () => {
+    renderPage()
+    const suggestions = await screen.findByText('2 suggestions')
+    expect(suggestions).toHaveAttribute('aria-live', 'polite')
+    expect(await screen.findByText('1 active signal')).toHaveAttribute('aria-live', 'polite')
+  })
+
+  it('requests the member list ONCE with members:read, and never without it', async () => {
+    const { unmount } = renderPage([...ALL, 'members:read'])
+    expect(await screen.findByText('CFO confirmed the 2027 budget')).toBeInTheDocument()
+    await screen.findByRole('list', { name: 'Suggested next actions' })
+    await waitFor(() => {
+      expect(organizationService.listMembers).toHaveBeenCalledTimes(1)
+    })
+    unmount()
+    vi.mocked(organizationService.listMembers).mockClear()
+    renderPage()
+    expect(await screen.findByText('CFO confirmed the 2027 budget')).toBeInTheDocument()
+    await screen.findByRole('list', { name: 'Suggested next actions' })
+    expect(organizationService.listMembers).not.toHaveBeenCalled()
+  })
+
+  it('tablet layout: priority panels side by side from md; workspace panels 2 equal (md), 2/3 + 1/3 (lg)', async () => {
+    renderPage()
+    const accounts = screen.getByRole('region', { name: 'Priority accounts' })
+    const deals = screen.getByRole('region', { name: 'Priority opportunities' })
+    // PanelBoundary adds no wrapper, so both panels are direct cells of the same grid.
+    const prioritiesGrid = accounts.parentElement
+    expect(prioritiesGrid).toBe(deals.parentElement)
+    expect(prioritiesGrid).toHaveClass('grid', 'grid-cols-1', 'md:grid-cols-2')
+    expect(prioritiesGrid).not.toHaveClass('lg:grid-cols-2')
+
+    const metrics = screen.getByRole('region', { name: 'Workspace metrics' })
+    expect(metrics).toHaveClass('grid-cols-1', 'sm:grid-cols-2', 'lg:grid-cols-4')
+    const leads = screen.getByRole('region', { name: 'Lead pipeline by status' })
+    const ai = screen.getByRole('region', { name: 'AI Intelligence' })
+    expect(leads.parentElement).toBe(ai.parentElement)
+    expect(leads.parentElement).toHaveClass('grid', 'grid-cols-1', 'md:grid-cols-2', 'lg:grid-cols-3')
+    expect(leads).toHaveClass('lg:col-span-2')
+    await screen.findByRole('region', { name: 'Revenue KPIs in EUR' })
+  })
+
+  it('workspace counts are "—" while loading and after a failure, never a 0; then the real counts', async () => {
+    let fail: (error: Error) => void = () => undefined
+    vi.mocked(crmService.getDashboardSummary).mockReturnValueOnce(
+      new Promise((_done, reject) => {
+        fail = reject
+      }),
+    )
+    renderPage()
+    const metrics = screen.getByRole('region', { name: 'Workspace metrics' })
+    expect(within(metrics).getAllByText('—')).toHaveLength(4)
+    expect(within(metrics).getAllByText('Loading…')).toHaveLength(4)
+    expect(metrics).not.toHaveTextContent(/\d/)
+
+    fail(new Error('down'))
+    expect(await within(metrics).findAllByText('Not available')).toHaveLength(4)
+    expect(within(metrics).getAllByText('—')).toHaveLength(4)
+    expect(metrics).not.toHaveTextContent(/\d/)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await within(metrics).findByText('12')).toBeInTheDocument()
+    expect(within(metrics).queryByText('—')).not.toBeInTheDocument()
+  })
+
+  it('a real count of 0 is still shown as 0', async () => {
+    vi.mocked(crmService.getDashboardSummary).mockResolvedValue({ ...DASHBOARD, contacts_total: 0 })
+    renderPage()
+    const metrics = screen.getByRole('region', { name: 'Workspace metrics' })
+    expect(await within(metrics).findByText('0')).toBeInTheDocument()
   })
 })
 

@@ -1,12 +1,17 @@
 import { X } from 'lucide-react'
+import { useRef, type RefObject } from 'react'
 import { NavLink } from 'react-router'
 
 import { appConfig } from '../../app/config'
 import { NAV_GROUPS } from '../../app/navigation'
+import { useModalDrawer } from '../../hooks/useModalDrawer'
 
 interface SidebarProps {
   open: boolean
+  /** Must be stable (useCallback). */
   onClose: () => void
+  /** The menu button: focus returns to it when the drawer closes. */
+  triggerRef: RefObject<HTMLElement | null>
 }
 
 function BrandMark() {
@@ -26,21 +31,35 @@ function BrandMark() {
   )
 }
 
-export function Sidebar({ open, onClose }: SidebarProps) {
+/**
+ * The main navigation: permanent from xl (1280px), a MODAL drawer below.
+ * `open` only ever applies to the drawer. Closed, the drawer is `invisible`
+ * below xl, so its links cannot be reached with Tab or a screen reader.
+ */
+export function Sidebar({ open, onClose, triggerRef }: SidebarProps) {
+  const drawerRef = useRef<HTMLElement>(null)
+  useModalDrawer({ open, onClose, drawerRef, triggerRef })
   return (
     <>
-      {/* Mobile overlay */}
+      {/* Drawer overlay (below xl = 1280px: phones, tablets, small laptops) */}
       <div
         aria-hidden="true"
+        data-testid="drawer-backdrop"
         onClick={onClose}
-        className={`fixed inset-0 z-30 bg-black/60 backdrop-blur-sm transition-opacity lg:hidden ${
+        className={`fixed inset-0 z-30 bg-black/60 backdrop-blur-sm transition-opacity xl:hidden ${
           open ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       />
       <aside
+        ref={drawerRef}
         id="app-sidebar"
-        className={`fixed inset-y-0 left-0 z-40 flex w-64 flex-col border-r border-navy-700 bg-navy-900 transition-transform lg:translate-x-0 ${
-          open ? 'translate-x-0' : '-translate-x-full'
+        {...(open ? { role: 'dialog', 'aria-modal': true, 'aria-label': 'Navigation menu' } : {})}
+        // Closing keeps the drawer visible until it has slid out; opening shows it at
+        // once (a hidden element cannot receive focus).
+        className={`fixed inset-y-0 left-0 z-40 flex w-64 flex-col border-r border-navy-700 bg-navy-900 xl:visible xl:translate-x-0 ${
+          open
+            ? 'visible translate-x-0 transition-transform'
+            : 'invisible -translate-x-full transition-[translate,visibility]'
         }`}
       >
         <div className="flex h-16 items-center justify-between border-b border-navy-700 px-5">
@@ -48,7 +67,7 @@ export function Sidebar({ open, onClose }: SidebarProps) {
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md p-1.5 text-slate-400 hover:bg-navy-800 hover:text-white lg:hidden"
+            className="rounded-md p-1.5 text-slate-400 hover:bg-navy-800 hover:text-white xl:hidden"
             aria-label="Close navigation"
           >
             <X className="size-5" aria-hidden="true" />

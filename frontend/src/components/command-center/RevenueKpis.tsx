@@ -20,7 +20,7 @@ export function RevenueKpis({ row, periodLabel }: { row: CurrencyRevenue; period
   const excluded = weighted.excluded_missing_probability + weighted.excluded_missing_amount
   const rate = winRate(won.count, lost.count)
   return (
-    <section aria-label={`Revenue KPIs in ${currency}`} className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+    <section aria-label={`Revenue KPIs in ${currency}`} className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
       <StatCard
         label="Open pipeline"
         value={money(open.amount)}

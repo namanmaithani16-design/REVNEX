@@ -1,4 +1,4 @@
-import { screen, waitFor } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -65,5 +65,23 @@ describe('PipelineByStagePanel', () => {
       expect(screen.getByText('No open USD pipeline')).toBeInTheDocument()
     })
     expect(revenueService.getRevenueByStage).toHaveBeenCalledTimes(2)
+  })
+
+  it('while loading, reserves stage-row placeholders inside the panel, then shows the stages', async () => {
+    let resolve: (value: ReturnType<typeof stagesOf>) => void = () => undefined
+    vi.mocked(revenueService.getRevenueByStage).mockReturnValue(
+      new Promise((done) => {
+        resolve = done
+      }),
+    )
+    renderWithAuth(<PipelineByStagePanel currency="EUR" />)
+    const loading = screen.getByRole('status', { name: 'Loading pipeline by stage…' })
+    expect(within(loading).getAllByTestId('stage-placeholder')).toHaveLength(4)
+    expect(screen.getByRole('heading', { name: 'Open pipeline by stage' })).toBeInTheDocument()
+
+    resolve(stagesOf([{ pipeline: 'Sales', stage: 'Proposal', currency: 'EUR', count: 2, with_amount: 2, amount: '4000.00' }]))
+    expect(await screen.findByText('Sales · Proposal')).toBeInTheDocument()
+    expect(screen.queryByRole('status', { name: 'Loading pipeline by stage…' })).not.toBeInTheDocument()
+    expect(revenueService.getRevenueByStage).toHaveBeenCalledTimes(1)
   })
 })

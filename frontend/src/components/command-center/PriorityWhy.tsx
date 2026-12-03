@@ -3,6 +3,7 @@ import { useCallback, useState } from 'react'
 import { useApiQuery } from '../../hooks/useApiQuery'
 import { formatDateTime } from '../../lib/labels'
 import { evidenceSummary } from '../../lib/priorityEvidence'
+import { TOUCH_TEXT_CONTROL } from '../../lib/touchTargets'
 import { getErrorStatus } from '../../services/apiClient'
 import { getCompanyPriority, getOpportunityPriority } from '../../services/intelligenceService'
 import type { CompanyPriority, OpportunityPriority, PriorityReason } from '../../types/api'
@@ -39,7 +40,7 @@ function WhyContent({ kind, id }: { kind: Kind; id: string }) {
         {data.confidence.level}
       </p>
       {reasons.length === 0 ? (
-        <p className="text-slate-500">No deciding reasons right now.</p>
+        <p className="text-slate-400">No deciding reasons right now.</p>
       ) : (
         <ul className="space-y-1">
           {reasons.map((reason, index) => {
@@ -47,7 +48,7 @@ function WhyContent({ kind, id }: { kind: Kind; id: string }) {
             return (
               <li key={`${reason.code}-${String(index)}`} className="text-slate-300">
                 {reason.text}
-                {evidence && <span className="block text-slate-500">{evidence}</span>}
+                {evidence && <span className="block text-slate-400">{evidence}</span>}
               </li>
             )
           })}
@@ -83,7 +84,10 @@ export function PriorityWhy({
         setOpen(event.currentTarget.open)
       }}
     >
-      <summary className="cursor-pointer text-xs text-blue-300 hover:text-blue-200" aria-label={`Why: ${name}`}>
+      <summary
+        className={`cursor-pointer text-xs text-blue-300 hover:text-blue-200 ${TOUCH_TEXT_CONTROL}`}
+        aria-label={`Why: ${name}`}
+      >
         {label}
       </summary>
       <div className="mt-2 rounded-lg bg-navy-950/40 p-3 ring-1 ring-inset ring-navy-700">

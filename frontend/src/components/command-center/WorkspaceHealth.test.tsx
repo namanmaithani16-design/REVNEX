@@ -31,7 +31,14 @@ describe('WorkspaceHealth', () => {
     await userEvent.click(screen.getByText('Workspace health'))
     expect(container.querySelector('details')).toHaveAttribute('open')
     expect(screen.getByText('All systems online')).toBeInTheDocument()
-    expect(screen.getByText('Integration status panel')).toBeInTheDocument()
+    expect(await screen.findByText('Integration status panel')).toBeInTheDocument()
+  })
+
+  it('does not mount (or request) the integration status until opened', async () => {
+    render(<WorkspaceHealth health={health('online')} showIntegrations />)
+    expect(screen.queryByText('Integration status panel')).not.toBeInTheDocument()
+    await userEvent.click(screen.getByText('Workspace health'))
+    expect(await screen.findByText('Integration status panel')).toBeInTheDocument()
   })
 
   it('hides integration status without integrations:read', () => {
@@ -39,5 +46,14 @@ describe('WorkspaceHealth', () => {
     const summary = container.querySelector('summary')
     expect(summary).toHaveTextContent('API offline') // visible while collapsed
     expect(screen.queryByText('Integration status panel')).not.toBeInTheDocument()
+  })
+
+  it('stacks system and integration status below lg (the integration list needs the full width)', async () => {
+    const { container } = render(<WorkspaceHealth health={health('online')} showIntegrations />)
+    await userEvent.click(screen.getByText('Workspace health'))
+    expect(await screen.findByText('Integration status panel')).toBeInTheDocument()
+    const body = container.querySelector('details > div')
+    expect(body).toHaveClass('grid', 'grid-cols-1', 'lg:grid-cols-2')
+    expect(body).not.toHaveClass('md:grid-cols-2') // two columns at 768px made the page scroll sideways
   })
 })

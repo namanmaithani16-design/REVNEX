@@ -1,4 +1,4 @@
-import { screen } from '@testing-library/react'
+import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -34,5 +34,23 @@ describe('TopCompaniesPanel', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Try again' }))
     expect(await screen.findByRole('link', { name: 'Acme' })).toBeInTheDocument()
     expect(revenueService.getRevenueByCompany).toHaveBeenCalledTimes(2)
+  })
+
+  it('while loading, shows five company-row placeholders (not a spinner), then the list', async () => {
+    let resolve: (value: ReturnType<typeof companiesOf>) => void = () => undefined
+    vi.mocked(revenueService.getRevenueByCompany).mockReturnValue(
+      new Promise((done) => {
+        resolve = done
+      }),
+    )
+    renderWithAuth(<TopCompaniesPanel currency="USD" />)
+    const loading = screen.getByRole('status', { name: 'Loading companies…' })
+    expect(within(loading).getAllByTestId('company-placeholder')).toHaveLength(5)
+    expect(loading).not.toHaveTextContent(/\d/) // no numbers while loading
+
+    resolve(companiesOf('USD'))
+    expect(await screen.findByRole('link', { name: 'Acme' })).toBeInTheDocument()
+    expect(screen.queryByRole('status', { name: 'Loading companies…' })).not.toBeInTheDocument()
+    expect(revenueService.getRevenueByCompany).toHaveBeenCalledTimes(1)
   })
 })

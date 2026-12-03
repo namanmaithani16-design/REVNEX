@@ -1,5 +1,6 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useState } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { formatExactMoney } from '../../lib/labels'
@@ -167,3 +168,68 @@ describe('RevenuePanel', () => {
     expect(revenueService.getRevenueByCompany).not.toHaveBeenCalled()
   })
 })
+
+describe('RevenuePanel never shows figures under another selection', () => {
+  function pending<T>() {
+    let resolve: (value: T) => void = () => undefined
+    const promise = new Promise<T>((done) => {
+      resolve = done
+    })
+    return { promise, resolve }
+  }
+
+  it('top companies: a currency change never relabels the old amounts', async () => {
+    vi.mocked(revenueService.getRevenueSummary).mockResolvedValue(summary())
+    vi.mocked(revenueService.getRevenueByCompany).mockResolvedValue(TOP)
+    renderWithAuth(<RevenuePanel showTopCompanies />)
+    expect(await screen.findByRole('link', { name: 'Acme' })).toBeInTheDocument()
+    const next = pending<RevenueByCompany>()
+    vi.mocked(revenueService.getRevenueByCompany).mockReturnValue(next.promise)
+    await userEvent.selectOptions(screen.getByLabelText('Currency'), 'USD')
+    expect(screen.getByRole('status', { name: 'Loading companies…' })).toBeInTheDocument()
+    expect(screen.queryByText(formatExactMoney('500.00', 'USD'))).not.toBeInTheDocument()
+    next.resolve({ ...TOP, currency: 'USD', items: [{ company_id: 'c2', company_name: 'Beta', count: 1, amount: '7.00', without_amount: 0 }] })
+    expect(await screen.findByRole('link', { name: 'Beta' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Acme' })).not.toBeInTheDocument()
+  })
+
+  it('a period change shows no figures until the new period answers (the picker stays)', async () => {
+    vi.mocked(revenueService.getRevenueSummary).mockResolvedValue(summary())
+    renderWithAuth(<RevenuePanel />)
+    expect(await screen.findByRole('region', { name: 'Revenue in USD' })).toBeInTheDocument()
+    const next = pending<RevenueSummary>()
+    vi.mocked(revenueService.getRevenueSummary).mockReturnValue(next.promise)
+    await userEvent.selectOptions(screen.getByLabelText('Won / lost period'), '90d')
+    expect(screen.getByLabelText('Won / lost period')).toHaveValue('90d')
+    expect(screen.queryByRole('region', { name: /Revenue in/ })).not.toBeInTheDocument()
+    next.resolve(summary())
+    expect(await screen.findByRole('region', { name: 'Revenue in USD' })).toBeInTheDocument()
+  })
+
+  it('another company shows no figures of the previous one', async () => {
+    vi.mocked(revenueService.getRevenueSummary).mockResolvedValue(summary())
+    const { unmount } = renderWithAuth(<CompanySwitcher />)
+    expect(await screen.findByRole('region', { name: 'Revenue in USD' })).toBeInTheDocument()
+    vi.mocked(revenueService.getRevenueSummary).mockReturnValue(new Promise(() => undefined))
+    await userEvent.click(screen.getByRole('button', { name: 'Next company' }))
+    expect(screen.queryByRole('region', { name: /Revenue in/ })).not.toBeInTheDocument()
+    unmount()
+  })
+})
+
+function CompanySwitcher() {
+  const [id, setId] = useState('c1')
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => {
+          setId('c2')
+        }}
+      >
+        Next company
+      </button>
+      <RevenuePanel companyId={id} />
+    </>
+  )
+}

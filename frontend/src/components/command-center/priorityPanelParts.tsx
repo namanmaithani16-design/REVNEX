@@ -1,6 +1,7 @@
 import type { LucideIcon } from 'lucide-react'
 
 import type { ActionIndex } from '../../lib/priorityActions'
+import { TOUCH_PILL } from '../../lib/touchTargets'
 import type { NextAction } from '../../types/api'
 import { Button } from '../ui/Button'
 import { EmptyState } from '../ui/EmptyState'
@@ -25,8 +26,8 @@ export const PRIORITY_ACCESS_MESSAGE =
 
 export function PriorityAccessRequired({ title, icon }: { title: string; icon: LucideIcon }) {
   return (
-    <Panel title={title} icon={icon}>
-      <EmptyState icon={icon} title="Priority needs more access" description={PRIORITY_ACCESS_MESSAGE} />
+    <Panel headingLevel={3} title={title} icon={icon}>
+      <EmptyState icon={icon} title="Not available for your role" description={PRIORITY_ACCESS_MESSAGE} />
     </Panel>
   )
 }
@@ -47,7 +48,7 @@ export function SuggestionsChip({ actions, name }: { actions: NextAction[]; name
     <a
       href={`#${NEXT_ACTIONS_ANCHOR}`}
       aria-label={`${label} for ${name}: see Next actions`}
-      className="mt-1 mr-3 inline-flex items-center gap-1 rounded-full bg-blue-500/10 px-2 py-0.5 text-xs font-medium text-blue-300 ring-1 ring-inset ring-blue-500/30 hover:bg-blue-500/20"
+      className={`mt-1 mr-3 inline-flex items-center gap-1 rounded-full bg-blue-500/10 px-2 py-0.5 text-xs font-medium text-blue-300 ring-1 ring-inset ring-blue-500/30 hover:bg-blue-500/20 ${TOUCH_PILL}`}
     >
       {label} <span aria-hidden="true">↓</span>
     </a>
@@ -75,5 +76,5 @@ export function ActionsFootnote({ actions, extra }: { actions: SharedActions; ex
     extra ?? null,
   ].filter(Boolean)
   if (parts.length === 0) return null
-  return <p className="mt-3 text-xs text-slate-500">{parts.join(' ')}</p>
+  return <p className="mt-3 text-xs text-slate-400">{parts.join(' ')}</p>
 }

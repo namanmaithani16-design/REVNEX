@@ -1,5 +1,7 @@
 import { ChevronLeft, ChevronRight } from 'lucide-react'
 
+import { TOUCH_ICON_BUTTON } from '../../lib/touchTargets'
+
 interface PaginationProps {
   page: number
   pageSize: number
@@ -26,7 +28,7 @@ export function Pagination({ page, pageSize, total, onPageChange }: PaginationPr
             onPageChange(page - 1)
           }}
           disabled={page <= 1}
-          className="rounded-md p-1.5 hover:bg-navy-800 disabled:opacity-40"
+          className={`rounded-md hover:bg-navy-800 disabled:opacity-40 ${TOUCH_ICON_BUTTON}`}
           aria-label="Previous page"
         >
           <ChevronLeft className="size-4" aria-hidden="true" />
@@ -40,7 +42,7 @@ export function Pagination({ page, pageSize, total, onPageChange }: PaginationPr
             onPageChange(page + 1)
           }}
           disabled={page >= pages}
-          className="rounded-md p-1.5 hover:bg-navy-800 disabled:opacity-40"
+          className={`rounded-md hover:bg-navy-800 disabled:opacity-40 ${TOUCH_ICON_BUTTON}`}
           aria-label="Next page"
         >
           <ChevronRight className="size-4" aria-hidden="true" />

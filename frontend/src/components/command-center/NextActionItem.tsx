@@ -3,6 +3,7 @@ import { Link } from 'react-router'
 import { categoryLabel, URGENCY_LABELS } from '../../lib/actionLabels'
 import { formatDateTime } from '../../lib/labels'
 import { evidenceItemText } from '../../lib/priorityEvidence'
+import { TOUCH_TEXT_CONTROL } from '../../lib/touchTargets'
 import type { NextAction } from '../../types/api'
 import { FreshnessIndicator } from '../intelligence/FreshnessIndicator'
 import { PriorityBadge } from '../intelligence/PriorityBadge'
@@ -61,7 +62,7 @@ export function NextActionItem({ action }: { action: NextAction }) {
         <p className="min-w-0 flex-1 text-sm font-medium text-slate-100">{action.text}</p>
       </div>
       <p className="mt-1 text-sm text-slate-400">{action.reason}</p>
-      <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
+      <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400">
         <RelatedRecords action={action} />
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400">
@@ -69,12 +70,12 @@ export function NextActionItem({ action }: { action: NextAction }) {
         <span>{URGENCY_LABELS[action.source.urgency]}</span>
         <span>· {action.source.type === 'company' ? 'From account priority' : 'From deal priority'}</span>
         <FreshnessIndicator priority={action.source} />
-        <span className="text-slate-500">computed {formatDateTime(action.source.evaluated_at)}</span>
+        <span className="text-slate-400">computed {formatDateTime(action.source.evaluated_at)}</span>
       </div>
       <div className="mt-1 flex flex-wrap gap-x-4">
         {action.evidence.length > 0 && (
           <details className="mt-1">
-            <summary className="cursor-pointer text-xs text-blue-300 hover:text-blue-200">
+            <summary className={`cursor-pointer text-xs text-blue-300 hover:text-blue-200 ${TOUCH_TEXT_CONTROL}`}>
               Evidence ({action.evidence.length})
             </summary>
             <ul className="mt-1 space-y-0.5 text-xs text-slate-400" aria-label={`Evidence for: ${action.text}`}>

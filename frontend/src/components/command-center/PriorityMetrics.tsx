@@ -15,7 +15,7 @@ function isCompanyPriority(priority: StoredPriority): priority is StoredCompanyP
  */
 export function PriorityMetrics({ priority }: { priority: StoredPriority | null }) {
   if (priority === null) {
-    return <span className="text-xs text-slate-500">Priority not available</span>
+    return <span className="text-xs text-slate-400">Priority not available</span>
   }
   if (!FRESHNESS_LABELS[priority.freshness].showsMetrics || priority.tier === null) {
     return <FreshnessIndicator priority={priority} />

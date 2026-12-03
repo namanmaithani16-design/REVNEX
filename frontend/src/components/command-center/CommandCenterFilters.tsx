@@ -10,15 +10,26 @@ import { SelectField } from '../ui/Field'
 export function CommandCenterFilters({
   currencies,
   currency,
+  loading = false,
 }: {
   /** Supported currencies (from GET /revenue/summary), in display order. */
   currencies: readonly string[]
   /** The currency currently displayed. */
   currency: string | null
+  /** The revenue summary is still loading: the currency field's space is reserved (CLS). */
+  loading?: boolean
 }) {
   const { filters, setFilters } = useCommandCenterFilters()
   return (
     <div className="flex flex-wrap items-end gap-3">
+      {loading && currency === null && (
+        // Same size as the currency field (label + 38px control) but NOT a control:
+        // no currency is offered before the supported ones are known.
+        <div aria-hidden="true" data-testid="currency-placeholder" className="w-28">
+          <div className="mb-1.5 h-5 text-sm font-medium text-slate-300">Currency</div>
+          <div className="h-[38px] animate-pulse rounded-lg border border-navy-600 bg-navy-950/60" />
+        </div>
+      )}
       {currency !== null && currencies.length > 0 && (
         <div className="w-28">
           <SelectField

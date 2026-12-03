@@ -30,6 +30,27 @@ export default defineConfig({
     strictPort: true,
     ...TEST_FS_ALLOW,
   },
+  build: {
+    rolldownOptions: {
+      output: {
+        // Sprint 5.3e: the framework libraries every page needs go into ONE
+        // long-lived `vendor` chunk (cached across app deploys); pages are
+        // split per route (lazy routes in src/app/routes.tsx).
+        codeSplitting: {
+          groups: [
+            {
+              name(moduleId: string) {
+                // Both separators: module ids use "/" but may use "\" on Windows.
+                return /[\\/]node_modules[\\/](react|react-dom|react-router|scheduler|axios)[\\/]/.test(moduleId)
+                  ? 'vendor'
+                  : null
+              },
+            },
+          ],
+        },
+      },
+    },
+  },
   preview: {
     port: 4173,
     strictPort: true,

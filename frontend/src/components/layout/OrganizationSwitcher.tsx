@@ -16,8 +16,10 @@ export function OrganizationSwitcher() {
   if (!activeOrganization) return null
 
   return (
-    <div className="flex items-center gap-2">
-      <Building aria-hidden="true" className="size-4 text-slate-500" />
+    // min-w-0: on narrow phones the picker shrinks (its text is cut) instead of pushing
+    // the user menu off the screen.
+    <div className="flex min-w-0 items-center gap-2">
+      <Building aria-hidden="true" className="size-4 shrink-0 text-slate-500" />
       <label htmlFor={id} className="sr-only">
         Organization
       </label>
@@ -29,7 +31,7 @@ export function OrganizationSwitcher() {
           // Record ids belong to one organization, so go back to a neutral page.
           void navigate('/')
         }}
-        className="max-w-[14rem] truncate rounded-lg border border-navy-600 bg-navy-900 px-2 py-1.5 text-sm text-slate-200 focus:border-blue-400 focus:outline-none"
+        className="max-w-[14rem] min-w-0 truncate rounded-lg border border-navy-600 bg-navy-900 px-2 py-1.5 text-sm text-slate-200 focus:border-blue-400 focus:outline-none"
       >
         {activeMemberships.map((membership) => (
           <option key={membership.organization_id} value={membership.organization_id}>

@@ -44,7 +44,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         icon: LayoutDashboard,
         available: true,
         plannedSprint: 1,
-        description: 'Revenue overview, pipeline and workspace health at a glance.',
+        description: 'Revenue, priorities, next actions and buying signals at a glance.',
       },
       {
         key: 'companies',

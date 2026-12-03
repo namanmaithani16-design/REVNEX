@@ -14,7 +14,7 @@ import { EmptyState } from '../ui/EmptyState'
 import { Panel } from '../ui/Panel'
 import { CommandCenterFilters } from './CommandCenterFilters'
 import { PanelBoundary } from './PanelBoundary'
-import { PanelSkeleton } from './PanelSkeleton'
+import { RevenueKpisLoading, RevenueOverviewSkeleton } from './LayoutSkeletons'
 import { PipelineByStagePanel } from './PipelineByStagePanel'
 import { RevenueKpis } from './RevenueKpis'
 import { TopCompaniesPanel } from './TopCompaniesPanel'
@@ -39,14 +39,18 @@ function UnknownCurrencyNote({ summary }: { summary: RevenueSummary }) {
 export function RevenueOverview() {
   const { filters } = useCommandCenterFilters()
   const closed = useMemo(() => closedPeriodParams(filters.period), [filters.period])
-  const { data, error, reload } = useApiQuery(
+  const { data, error, isLoading, reload } = useApiQuery(
     useCallback((signal: AbortSignal) => getRevenueSummary(closed, signal), [closed]),
   )
+  // `data` may still be the PREVIOUS period's answer (while loading, or after a
+  // failure). It only tells which currencies exist; every figure comes from
+  // `current`, so no amount is ever shown under another period's label.
+  const current = !isLoading && error === null ? data : null
   const periodLabel = PERIOD_OPTIONS.find((option) => option.value === filters.period)?.label ?? ''
 
   const ordered = data ? orderCurrenciesByOpenCount(data) : []
   const currency = resolveCurrency(filters.currency, ordered)
-  const row = data?.currencies.find((entry) => entry.currency === currency) ?? null
+  const row = current?.currencies.find((entry) => entry.currency === currency) ?? null
 
   return (
     <section aria-labelledby="revenue-overview" className="space-y-4">
@@ -61,36 +65,41 @@ export function RevenueOverview() {
             {currency !== null && <span>All amounts in {currency}; currencies are never combined.</span>}
           </p>
         </div>
-        <CommandCenterFilters currencies={ordered} currency={currency} />
+        <CommandCenterFilters currencies={ordered} currency={currency} loading={error === null && !data} />
       </div>
 
       {error !== null && (
-        <Panel title="Revenue" icon={Banknote}>
+        <Panel headingLevel={3} title="Revenue" icon={Banknote}>
           <ErrorState error={error} onRetry={reload} />
         </Panel>
       )}
-      {error === null && !data && (
-        <Panel title="Revenue" icon={Banknote}>
-          <PanelSkeleton label="Loading revenue…" rows={4} />
-        </Panel>
-      )}
-      {data && row === null && (
-        <Panel title="Revenue" icon={Banknote}>
+      {/* Same layout as the loaded overview (KPI cards, both panels, footnote), so the
+          sections below do not move when the data arrives (CLS). */}
+      {isLoading && currency === null && <RevenueOverviewSkeleton />}
+      {isLoading && currency !== null && <RevenueKpisLoading />}
+      {current && row === null && (
+        <Panel headingLevel={3} title="Revenue" icon={Banknote}>
           <EmptyState
             icon={Banknote}
             title="No opportunities with a currency yet"
             description="Revenue figures appear here once deals with an amount and a currency are added or synced."
           />
-          <UnknownCurrencyNote summary={data} />
+          <UnknownCurrencyNote summary={current} />
         </Panel>
       )}
-      {data && row !== null && currency !== null && (
+      {current && row !== null && (
         <>
           <PanelBoundary title="Revenue KPIs">
             <RevenueKpis row={row} periodLabel={periodLabel} />
           </PanelBoundary>
-          <UnknownCurrencyNote summary={data} />
-          <div className="grid gap-6 lg:grid-cols-3">
+          <UnknownCurrencyNote summary={current} />
+        </>
+      )}
+      {/* Open pipeline does not depend on the period: these panels stay (and do not
+          request again) while the figures above load or after they failed. */}
+      {data && currency !== null && (
+        <>
+          <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
             <PanelBoundary title="Open pipeline by stage">
               <PipelineByStagePanel currency={currency} />
             </PanelBoundary>
@@ -98,7 +107,7 @@ export function RevenueOverview() {
               <TopCompaniesPanel currency={currency} />
             </PanelBoundary>
           </div>
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-400">
             {PERIOD_SCOPE_NOTE} {data.totals_note}
           </p>
         </>

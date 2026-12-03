@@ -7,7 +7,7 @@ import * as intelligenceService from '../../services/intelligenceService'
 import * as organizationService from '../../services/organizationService'
 import { actionsPageOf, nextAction } from '../../test/priorityFixtures'
 import { makeAuth, membership, renderWithAuth } from '../../test/renderWithAuth'
-import type { NextActionsPage } from '../../types/api'
+import type { Member, NextActionsPage } from '../../types/api'
 import { NextActionsPanel } from './NextActionsPanel'
 
 vi.mock('../../services/intelligenceService')
@@ -16,9 +16,22 @@ vi.mock('../../services/organizationService')
 const PRIORITY = ['companies:read', 'opportunities:read', 'signals:read']
 const MEMBER_ID = '3bdda8cc-7619-4df7-ab60-a7aa517fea1c'
 
-function renderPanel(path = '/', permissions: string[] = PRIORITY) {
+// The page's ONE member list, passed down (the panel never fetches members itself).
+const GRACE: Member = {
+  membership_id: 'm2',
+  user_id: MEMBER_ID,
+  email: 'grace@example.com',
+  first_name: 'Grace',
+  last_name: 'Hopper',
+  role: 'member',
+  status: 'active',
+  joined_at: null,
+  created_at: '2026-11-01T00:00:00Z',
+}
+
+function renderPanel(path = '/', permissions: string[] = PRIORITY, members: Member[] | null = [GRACE]) {
   const auth = makeAuth({ memberships: [membership({ permissions })] })
-  return renderWithAuth(<NextActionsPanel />, { auth, path, route: '/' })
+  return renderWithAuth(<NextActionsPanel members={members} />, { auth, path, route: '/' })
 }
 
 function page(overrides: Partial<NextActionsPage> = {}): NextActionsPage {
@@ -49,19 +62,6 @@ function httpError(status: number, body: unknown): AxiosError {
 
 beforeEach(() => {
   vi.mocked(intelligenceService.getNextActions).mockResolvedValue(page())
-  vi.mocked(organizationService.listMembers).mockResolvedValue([
-    {
-      membership_id: 'm2',
-      user_id: MEMBER_ID,
-      email: 'grace@example.com',
-      first_name: 'Grace',
-      last_name: 'Hopper',
-      role: 'member',
-      status: 'active',
-      joined_at: null,
-      created_at: '2026-11-01T00:00:00Z',
-    },
-  ])
 })
 
 afterEach(() => {
@@ -121,10 +121,9 @@ describe('NextActionsPanel', () => {
     })
   })
 
-  it('offers members only with members:read', async () => {
+  it('offers members only with members:read, from the page list (never fetching them itself)', async () => {
     const { unmount } = renderPanel()
     await screen.findByText('Reply to Acme')
-    expect(organizationService.listMembers).not.toHaveBeenCalled()
     expect(within(screen.getByLabelText('Owner')).queryByText('Grace Hopper')).not.toBeInTheDocument()
     unmount()
 
@@ -135,6 +134,7 @@ describe('NextActionsPanel', () => {
     await waitFor(() => {
       expect(lastParams()).toEqual({ page: 1, page_size: 10, owner_user_id: MEMBER_ID })
     })
+    expect(organizationService.listMembers).not.toHaveBeenCalled()
   })
 
   it('labels an owner from the URL that is not a known member honestly', async () => {

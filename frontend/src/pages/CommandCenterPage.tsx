@@ -16,7 +16,6 @@ import { ErrorState } from '../components/crm/ListStates'
 import { Badge } from '../components/ui/Badge'
 import { EmptyState } from '../components/ui/EmptyState'
 import { Panel } from '../components/ui/Panel'
-import { LoadingBlock } from '../components/ui/Spinner'
 import { StatCard } from '../components/ui/StatCard'
 import { useApiQuery } from '../hooks/useApiQuery'
 import { useAuth } from '../hooks/useAuth'
@@ -27,7 +26,7 @@ import { clearSignalFilters, hasSignalFilters } from '../lib/signalFilters'
 import { indexActions } from '../lib/priorityActions'
 import { getDashboardSummary } from '../services/crmService'
 import { getNextActions } from '../services/intelligenceService'
-import { listAuditEvents } from '../services/organizationService'
+import { listAuditEvents, listMembers } from '../services/organizationService'
 
 /** "company.created" -> "Company created" */
 function describeEvent(eventType: string): string {
@@ -42,7 +41,7 @@ function RecentActivity({ organizationId }: { organizationId: string }) {
   )
   const { data, error, reload } = useApiQuery(fetcher)
   if (error !== null) return <ErrorState error={error} onRetry={reload} />
-  if (!data) return <LoadingBlock />
+  if (!data) return <PanelSkeleton label="Loading recent activity…" rows={4} />
   if (data.items.length === 0) {
     return <EmptyState icon={History} title="Nothing has happened yet" description="Changes made by your team will be listed here." />
   }
@@ -51,7 +50,7 @@ function RecentActivity({ organizationId }: { organizationId: string }) {
       {data.items.map((event) => (
         <li key={event.id} className="flex items-center justify-between gap-3 py-2">
           <span className="text-slate-200">{describeEvent(event.event_type)}</span>
-          <span className="shrink-0 text-xs text-slate-500">{formatDateTime(event.created_at)}</span>
+          <span className="shrink-0 text-xs text-slate-400">{formatDateTime(event.created_at)}</span>
         </li>
       ))}
     </ul>
@@ -63,29 +62,36 @@ function WorkspaceOverview() {
   const fetchSummary = useCallback((signal: AbortSignal) => getDashboardSummary(signal), [])
   const summary = useApiQuery(fetchSummary)
   const data = summary.data
+  // Without an answer there is no count: never a 0 that could pass for data.
+  const missingHint = summary.error === null ? 'Loading…' : 'Not available'
   return (
     <>
       {summary.error !== null && <ErrorState error={summary.error} onRetry={summary.reload} />}
-      <section aria-label="Workspace metrics" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <section aria-label="Workspace metrics" className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard
           label="Companies"
-          value={data?.companies_total ?? 0}
+          value={data?.companies_total ?? '—'}
           icon={Building2}
-          hint={data ? plural(data.companies_by_stage.customer ?? 0, 'customer') : 'Loading…'}
+          hint={data ? plural(data.companies_by_stage.customer ?? 0, 'customer') : missingHint}
         />
-        <StatCard label="Contacts" value={data?.contacts_total ?? 0} icon={UserRound} hint="People in your CRM" />
+        <StatCard label="Contacts" value={data?.contacts_total ?? '—'} icon={UserRound} hint={data ? 'People in your CRM' : missingHint} />
         <StatCard
           label="Open leads"
-          value={data?.leads_open ?? 0}
+          value={data?.leads_open ?? '—'}
           icon={Target}
-          hint={data ? `${plural(data.leads_total, 'lead')} in total` : 'Loading…'}
+          hint={data ? `${plural(data.leads_total, 'lead')} in total` : missingHint}
         />
-        <StatCard label="Active members" value={data?.active_members ?? 0} icon={Users} hint="People in this organization" />
+        <StatCard
+          label="Active members"
+          value={data?.active_members ?? '—'}
+          icon={Users}
+          hint={data ? 'People in this organization' : missingHint}
+        />
       </section>
 
-      <div className="grid gap-6 lg:grid-cols-3">
-        <Panel title="Lead pipeline by status" icon={Target} className="lg:col-span-2">
-          {!data && summary.error === null && <LoadingBlock />}
+      <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
+        <Panel headingLevel={3} title="Lead pipeline by status" icon={Target} className="lg:col-span-2">
+          {!data && summary.error === null && <PanelSkeleton label="Loading lead pipeline…" rows={4} />}
           {data?.leads_total === 0 && (
             <EmptyState icon={Target} title="No leads yet" description="Leads you add will be counted here by status." />
           )}
@@ -123,7 +129,7 @@ function WorkspaceOverview() {
 /** Honest placeholder: AI agents are planned (Sprint 7), not built. */
 function AiIntelligencePanel() {
   return (
-    <Panel title="AI Intelligence" icon={Sparkles}>
+    <Panel headingLevel={3} title="AI Intelligence" icon={Sparkles}>
       <EmptyState
         icon={Sparkles}
         title="Planned for Sprint 7"
@@ -142,6 +148,18 @@ function AiIntelligencePanel() {
 function CommandCenterContent() {
   const { activeOrganization, can } = useAuth()
   const health = useBackendHealth()
+  // ONE member list for every panel that names people (owners, history actors,
+  // the owner picker), and none without members:read.
+  const canMembers = can('members:read')
+  const organizationId = activeOrganization?.organization_id ?? null
+  const membersQuery = useApiQuery(
+    useCallback(
+      (signal: AbortSignal) =>
+        canMembers && organizationId ? listMembers(organizationId, signal) : Promise.resolve(null),
+      [canMembers, organizationId],
+    ),
+  )
+  const members = membersQuery.data
   // Stored priority (and its actions / live "Why?") needs all three read permissions.
   const canPriority = can('companies:read') && can('opportunities:read') && can('signals:read')
   // ONE next-actions request for both priority panels (never per row).
@@ -189,12 +207,12 @@ function CommandCenterContent() {
             <span>Computed by the priority worker; each row shows how current it is.</span>
           </p>
         </div>
-        <div className="grid gap-6 lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
           <PanelBoundary title="Priority accounts">
             {can('companies:read') ? (
-              <PriorityAccountsPanel actions={actions} canPriority={canPriority} />
+              <PriorityAccountsPanel actions={actions} canPriority={canPriority} members={members} />
             ) : (
-              <Panel title="Priority accounts" icon={Crown}>
+              <Panel headingLevel={3} title="Priority accounts" icon={Crown}>
                 <EmptyState icon={Crown} title="Not available for your role" description="Needs permission to read companies." />
               </Panel>
             )}
@@ -203,7 +221,7 @@ function CommandCenterContent() {
             {can('opportunities:read') ? (
               <PriorityOpportunitiesPanel actions={actions} canPriority={canPriority} />
             ) : (
-              <Panel title="Priority opportunities" icon={Target}>
+              <Panel headingLevel={3} title="Priority opportunities" icon={Target}>
                 <EmptyState icon={Target} title="Not available for your role" description="Needs permission to read opportunities." />
               </Panel>
             )}
@@ -211,7 +229,7 @@ function CommandCenterContent() {
         </div>
       </section>
 
-      <section id={NEXT_ACTIONS_ANCHOR} aria-labelledby="next-actions-heading" className="scroll-mt-6 space-y-4">
+      <section id={NEXT_ACTIONS_ANCHOR} aria-labelledby="next-actions-heading" className="scroll-mt-20 space-y-4">
         <div>
           <h2 id="next-actions-heading" className="flex items-center gap-2 text-base font-semibold text-white">
             <ListChecks aria-hidden="true" className="size-4 text-blue-400" />
@@ -224,9 +242,9 @@ function CommandCenterContent() {
         </div>
         <PanelBoundary title="Next actions">
           {canPriority ? (
-            <NextActionsPanel />
+            <NextActionsPanel members={members} />
           ) : (
-            <Panel title="Suggestions" icon={ListChecks}>
+            <Panel headingLevel={3} title="Suggestions" icon={ListChecks}>
               <EmptyState
                 icon={ListChecks}
                 title="Not available for your role"
@@ -250,9 +268,9 @@ function CommandCenterContent() {
         </div>
         <PanelBoundary title="Buying signals">
           {can('signals:read') ? (
-            <SignalsPanel />
+            <SignalsPanel members={members} />
           ) : (
-            <Panel title="Signals" icon={Radar}>
+            <Panel headingLevel={3} title="Signals" icon={Radar}>
               <EmptyState icon={Radar} title="Not available for your role" description="Needs permission to read signals." />
             </Panel>
           )}
@@ -267,13 +285,13 @@ function CommandCenterContent() {
           <WorkspaceOverview />
         </PanelBoundary>
         <PanelBoundary title="Recent activity">
-          <Panel title="Recent Activity" icon={History}>
+          <Panel headingLevel={3} title="Recent Activity" icon={History}>
             {activeOrganization && can('audit:read') ? (
               <RecentActivity organizationId={activeOrganization.organization_id} />
             ) : (
               <EmptyState
                 icon={History}
-                title="Visible to owners and admins"
+                title="Not available for your role"
                 description="The organization's activity log is shown to owners and admins."
               />
             )}
@@ -293,12 +311,13 @@ function CommandCenterContent() {
  * checks its own permission, loads on its own and fails on its own: one
  * failing panel never takes the page down.
  *
- * Organization switch (Sprint 5.3c): switching while on this page (the
- * switcher navigates to `/`, which does not remount it) first clears the Next
- * Actions and buying-signal URL filters (member ids belong to one
- * organization; signal filters since Sprint 5.3d), then mounts
- * fresh content for the new organization. Nothing of the previous
- * organization stays on screen meanwhile.
+ * Organization switch: the PRIMARY safeguard is `AppLayout`, which keys
+ * `<main>` by organization (since Sprint 2), so a switch remounts this page
+ * (pinned by layouts/AppLayout.test.tsx). The reset below (Sprint 5.3c) is a
+ * SECOND safeguard for this page on its own (e.g. rendered without that
+ * layout): it clears the Next Actions and buying-signal URL filters (member
+ * ids belong to one organization) and mounts fresh content for the new
+ * organization, so nothing of the previous one stays on screen.
  */
 export function CommandCenterPage() {
   const { activeOrganization } = useAuth()
@@ -323,7 +342,7 @@ export function CommandCenterPage() {
     <>
       <PageHeader
         title="Revenue Command Center"
-        description={`${activeOrganization?.organization_name ?? ''} · revenue, pipeline and workspace at a glance`}
+        description={`${activeOrganization?.organization_name ?? ''} · revenue, priorities, next actions and buying signals at a glance`}
       />
       {switching ? (
         <>

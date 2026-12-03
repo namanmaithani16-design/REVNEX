@@ -7,6 +7,7 @@ import * as organizationService from '../../services/organizationService'
 import * as signalService from '../../services/signalService'
 import { makeAuth, membership, renderWithAuth } from '../../test/renderWithAuth'
 import { buyingSignal, signalPage } from '../../test/signalFixtures'
+import type { Member } from '../../types/api'
 import { SignalsPanel } from './SignalsPanel'
 
 vi.mock('../../services/signalService')
@@ -14,9 +15,9 @@ vi.mock('../../services/organizationService')
 
 const READ = ['signals:read', 'companies:read']
 
-function renderPanel(path = '/', permissions: string[] = READ) {
+function renderPanel(path = '/', permissions: string[] = READ, members: Member[] | null = null) {
   const auth = makeAuth({ memberships: [membership({ permissions })] })
-  return renderWithAuth(<SignalsPanel />, { auth, path, route: '/' })
+  return renderWithAuth(<SignalsPanel members={members} />, { auth, path, route: '/' })
 }
 
 function lastParams() {
@@ -44,7 +45,6 @@ beforeEach(() => {
       12,
     ),
   )
-  vi.mocked(organizationService.listMembers).mockResolvedValue([])
 })
 
 afterEach(() => {
@@ -145,14 +145,42 @@ describe('SignalsPanel', () => {
     expect(await screen.findByText('Not available for your role')).toBeInTheDocument()
   })
 
-  it('loads members for history names only with members:read', async () => {
-    const { unmount } = renderPanel()
-    await screen.findByText('Newest')
+  it('names history actors from the page member list and never fetches members itself', async () => {
+    vi.mocked(signalService.listSignalEvents).mockResolvedValue({
+      items: [
+        {
+          id: 'e1',
+          signal_id: 's1',
+          event_type: 'created',
+          from_status: null,
+          to_status: 'active',
+          actor_user_id: 'user-1',
+          reason: null,
+          details: {},
+          created_at: '2026-11-28T10:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 100,
+    })
+    const ada: Member = {
+      membership_id: 'm1',
+      user_id: 'user-1',
+      email: 'ada@example.com',
+      first_name: 'Ada',
+      last_name: 'Lovelace',
+      role: 'member',
+      status: 'active',
+      joined_at: null,
+      created_at: '',
+    }
+    renderPanel('/', [...READ, 'members:read'], [ada])
+    const first = (await screen.findAllByRole('button', { name: 'Show history' }))[0]
+    if (!first) throw new Error('no history button')
+    await userEvent.click(first)
+    expect(await screen.findByText(/Ada Lovelace/)).toBeInTheDocument()
     expect(organizationService.listMembers).not.toHaveBeenCalled()
-    unmount()
-    renderPanel('/', [...READ, 'members:read'])
-    await screen.findByText('Newest')
-    expect(organizationService.listMembers).toHaveBeenCalledTimes(1)
   })
 
   it('links companies only with companies:read', async () => {
@@ -160,5 +188,26 @@ describe('SignalsPanel', () => {
     await screen.findByText('Newest')
     expect(screen.queryByRole('link', { name: 'Acme' })).not.toBeInTheDocument()
     expect(screen.getByText('Acme')).toBeInTheDocument()
+  })
+
+  it('lays the four filters out as a grid (1 / 2x2 from sm / 4 from lg), each select filling its cell', async () => {
+    renderPanel('/?signals_type=funding')
+    await screen.findByText('Newest')
+    const filters = screen.getByTestId('signal-filters')
+    expect(filters).toHaveClass('grid', 'grid-cols-1', 'sm:grid-cols-2', 'lg:grid-cols-4')
+    const selects = within(filters).getAllByRole('combobox')
+    expect(selects.map((select) => select.id && document.querySelector(`label[for="${select.id}"]`)?.textContent)).toEqual([
+      'Status',
+      'Type',
+      'Severity',
+      'Source',
+    ])
+    for (const cell of Array.from(filters.children)) expect(cell.className).not.toMatch(/\bw-\d/) // no fixed widths
+    // The selected value from the URL is kept, and changing a filter still maps to its parameter.
+    expect(screen.getByLabelText('Type')).toHaveValue('funding')
+    await userEvent.selectOptions(screen.getByLabelText('Severity'), 'high')
+    await waitFor(() => {
+      expect(lastParams()).toEqual({ status: 'active', page: 1, page_size: 10, signal_type: 'funding', severity: 'high' })
+    })
   })
 })
