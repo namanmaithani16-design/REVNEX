@@ -18,6 +18,17 @@ RUN npm run build
 # Runs as a non-root user and listens on 8080.
 FROM nginxinc/nginx-unprivileged:stable-alpine AS runtime
 COPY nginx.conf /etc/nginx/conf.d/default.conf
+# Not in conf.d/: nginx loads every conf.d/*.conf at http level by itself.
+COPY security-headers.conf /etc/nginx/snippets/security-headers.conf
+# Fail the build, not the running container, on a broken configuration.
+# "backend" resolves only on the Compose network, so the check runs on a
+# temporary copy whose proxy target is 127.0.0.1; everything else is tested
+# exactly as shipped.
+RUN sed 's#http://backend:8000#http://127.0.0.1:8000#g' /etc/nginx/conf.d/default.conf > /tmp/default.conf \
+    && sed 's#include /etc/nginx/conf.d/\*.conf;#include /tmp/default.conf;#' /etc/nginx/nginx.conf > /tmp/nginx.conf \
+    && grep -q 'include /tmp/default.conf;' /tmp/nginx.conf \
+    && nginx -t -c /tmp/nginx.conf \
+    && rm /tmp/default.conf /tmp/nginx.conf
 COPY --from=build /app/dist /usr/share/nginx/html
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \

@@ -281,12 +281,14 @@ GitHub Actions is configured to run these checks, the integration tests on Postg
 
 Implemented controls include the authentication, tenant-isolation and database-role measures above, AES-256-GCM encryption of stored CRM credentials, verified webhooks, secret-safe logging and an audit log.
 
+The frontend's nginx container sends security headers on every response, including error responses and proxied API answers: a same-origin Content-Security-Policy, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy` (defined once in `frontend/security-headers.conf`). CI checks them with `infrastructure/check-security-headers.sh`. They apply only to the Docker frontend (port 3000), not to the Vite development server.
+
 **REVNEX is not ready for public deployment.** Known gaps include:
 
 - No email delivery, email verification or multi-factor authentication.
 - No HTTPS, secrets manager or production deployment configuration.
 - No live HubSpot or Salesforce verification.
-- The frontend's nginx image still needs hardening: its security headers are not applied to served pages, and compression is off.
+- The frontend's nginx image still needs work: no `Strict-Transport-Security` (it belongs where HTTPS is terminated, which does not exist yet), and compression is off.
 - No automated dependency vulnerability scanning in CI.
 
 No SOC 2, GDPR or other compliance certification is claimed. The [roadmap](docs/roadmap.md) lists further gaps. No license has been published for this repository yet.

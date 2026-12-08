@@ -230,6 +230,8 @@ jobs:
             echo "The worker never connected as revnex_worker (60 s)." >&2
             exit 1
           fi
+      - name: Security headers through the frontend proxy
+        run: bash infrastructure/check-security-headers.sh http://127.0.0.1:3000
       - name: Show logs on failure
         if: failure()
         run: docker compose --profile app logs
