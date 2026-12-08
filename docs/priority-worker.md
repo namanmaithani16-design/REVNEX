@@ -124,7 +124,9 @@ Do these in order. Each step must succeed before the next.
    - after the backlog, most cycles log nothing;
    - many `*_failed` entries call for looking at `last_error_code` on the rows.
 8. **Rollback** is simply `PRIORITY_WORKER_ENABLED=false` and a restart. Stored rows
-   are derived data: nothing has to be undone, and they are not shown anywhere yet.
+   are derived data: nothing has to be undone. The lists, the Command Center and
+   `GET /intelligence/actions` keep showing the last results with their freshness
+   (they become dirty or expired until the worker runs again).
 
 ## 5. Operations and troubleshooting
 

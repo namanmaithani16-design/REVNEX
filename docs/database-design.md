@@ -1,11 +1,27 @@
 # REVNEX Database Design
 
-## 1. What exists (after Sprint 2)
+## 1. What exists
 
-| Migration | Creates |
+The schema is built by 14 Alembic migrations, `0001` to `0014` (current head: `0014`), in `backend/alembic/versions/`:
+
+| Migration | File |
 |---|---|
-| `0001` initial baseline (Sprint 1) | Nothing but Alembic's `alembic_version` bookmark |
-| `0002` identity, organizations, CRM, audit (Sprint 2) | The 10 tables below |
+| `0001` | `20261126_0001_initial_baseline.py` |
+| `0002` | `20261127_0002_identity_organizations_crm_audit.py` |
+| `0003` | `20261128_0003_least_privilege_role_and_rls.py` |
+| `0004` | `20261128_0004_integrations.py` |
+| `0005` | `20261128_0005_org_scoped_integration_keys.py` |
+| `0006` | `20261128_0006_salesforce_outbound_endpoint.py` |
+| `0007` | `20261128_0007_opportunities_and_company_owner.py` |
+| `0008` | `20261128_0008_opportunity_mappings_and_pipeline.py` |
+| `0009` | `20261128_0009_activities.py` |
+| `0010` | `20261128_0010_engagement_snapshots.py` |
+| `0011` | `20261129_0011_buying_signals.py` |
+| `0012` | `20261129_0012_deterministic_signals.py` |
+| `0013` | `20261130_0013_stored_priorities.py` |
+| `0014` | `20261130_0014_priority_worker_security.py` |
+
+The diagram shows the identity, tenancy and core CRM tables (migration `0002`). The table after it lists those and the later business tables, with the migration that added each. The integration tables are in [section 3c](#3c-integration-tables-sprint-3-migrations-00040006); the database roles and Row-Level Security in sections [3a](#3a-database-roles-least-privilege-sprint-25) and [3b](#3b-row-level-security-design).
 
 ```
                        ┌──────────────┐
@@ -88,7 +104,7 @@ REVNEX uses a **shared database with a shared schema**: every business row carri
 
 ## 3a. Database roles (least privilege, Sprint 2.5)
 
-Two logins, two jobs:
+Three logins, three jobs: the **owner** changes the schema and provisions the other roles; the **API** role `revnex_app` serves requests; the **worker** role `revnex_worker` runs background jobs. The table compares the owner and the API role; the worker's login is described after it.
 
 | | Owner (`revnex`, from `POSTGRES_USER`) | Runtime role (`revnex_app`) |
 |---|---|---|
@@ -193,8 +209,8 @@ cd backend
 .\.venv\Scripts\Activate.ps1
 
 alembic upgrade head                                  # apply all migrations as the OWNER (MIGRATION_DATABASE_URL); safe to repeat
-python -m app.db.provision                            # give revnex_app its password from DATABASE_URL (safe to repeat)
-alembic current                                       # should print: 0012 (head)
+python -m app.db.provision                            # give revnex_app and revnex_worker their passwords (safe to repeat)
+alembic current                                       # should print: 0014 (head)
 alembic history                                       # list all revisions
 alembic check                                         # fails if models changed without a migration
 alembic revision --autogenerate -m "add opportunities"  # generate a new migration from model changes
@@ -222,4 +238,14 @@ alembic upgrade head --sql                            # print the SQL without ru
 
 ## 7. Test database
 
-Integration tests use a **separate database, `revnex_test`**, in the same Docker PostgreSQL, with **two logins**: the owner (`REVNEX_TEST_DATABASE_URL`, used to migrate, empty tables and inspect all tenants) and `revnex_app` (`REVNEX_TEST_APP_DATABASE_URL`, used by the API under test, so every API test also runs under RLS). The fixtures **refuse to run unless the database name ends in `_test`**, because they empty every table between tests. They apply the real Alembic migrations (never `create_all`). See [development-guide.md](development-guide.md#6-testing-and-code-quality).
+Integration tests use a **separate database, `revnex_test`**, in the same Docker PostgreSQL, with **three logins**:
+
+| Variable | Login | Used for |
+|---|---|---|
+| `REVNEX_TEST_DATABASE_URL` | the owner | Migrating the test database, emptying tables between tests, inspecting all tenants |
+| `REVNEX_TEST_APP_DATABASE_URL` | `revnex_app` | The API under test, so every API test also runs under RLS |
+| `REVNEX_TEST_WORKER_DATABASE_URL` | `revnex_worker` | Worker and worker-security tests, under RLS |
+
+All three must name the same database. Without `REVNEX_TEST_DATABASE_URL` the integration tests are skipped; without either of the other two, the run stops instead of skipping. The worker and discovery roles' privileges are pinned by `tests/integration/test_worker_security.py`.
+
+The fixtures **refuse to run unless the database name ends in `_test`**, because they empty every table between tests. They apply the real Alembic migrations (never `create_all`). See [development-guide.md](development-guide.md#6-testing-and-code-quality).

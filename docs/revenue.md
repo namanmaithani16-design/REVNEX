@@ -84,11 +84,41 @@ Example (`/summary`, shortened):
 
 ## 5. Screens
 
-* **Overview → Revenue**: one block per currency (open, weighted with coverage,
-  won, lost), a won/lost period (All time, Last 90 days, Year to date), the
-  unknown-currency notice, and the top 5 companies by open pipeline for one
-  currency at a time.
-* **Company page → Revenue**: the same figures for that company.
+**Revenue Command Center** (`/`, the landing page; needs `opportunities:read`).
+It shows **one currency at a time**:
+
+* **Currency:** only the currencies `GET /revenue/summary` returns for the
+  organization. The default is the one with the most open deals (ties in
+  alphabetical order).
+* **Won / lost period:** All time, Last 90 days (the default) or Year to date. It
+  applies to won and lost deals only; open and weighted pipeline are always as of
+  today.
+* Both choices are kept in the URL (`currency`, `period`).
+* **KPI cards:**
+  * *Open pipeline* and *Weighted pipeline*, with the deals excluded from the
+    weighted figure;
+  * *Won*, with the lost amount below it;
+  * *Win rate*: won deals as a share of closed deals, **by number of deals**,
+    shown as "—" when nothing closed in the period.
+* **Open pipeline by stage** (`GET /revenue/by-stage`): open deals of the chosen
+  currency per pipeline and stage label, with the number of deals without an
+  amount, and a note when the list is truncated.
+* **Top companies by open pipeline** (`GET /revenue/by-company`): the top 5
+  companies for the chosen currency. Never filtered by the period.
+* The unknown-currency notice: deals without a currency are counted, never
+  added.
+* **No stale figures:**
+  * while a new currency or period loads, the affected cards and panels show
+    placeholders, never the previous selection's figures;
+  * a failed request shows an error with a retry.
+
+**Company page → Revenue** (the company's own figures; also needs
+`opportunities:read`):
+
+* one block per currency: open, weighted with coverage, won and lost;
+* a won/lost period (All time, the default, Last 90 days, Year to date);
+* the unknown-currency notice;
+* no top-companies list.
 
 Amounts are formatted from the decimal strings (`Intl.NumberFormat` on the
 string), so large values never pass through a JavaScript float.
@@ -99,5 +129,5 @@ string), so large values never pass through a JavaScript float.
 * Possible duplicates between manual and CRM opportunities are not detected.
 * Stage labels are shown as stored: HubSpot sends internal stage ids
   (readable labels need HubSpot's pipelines API) and stages have no order.
-* The by-stage breakdown has an API but no screen yet (planned with the
-  Customer 360 / pipeline screens).
+* The by-stage breakdown is shown on the Revenue Command Center (Sprint 5.3a); the
+  Customer 360 / pipeline screens are not built yet.
