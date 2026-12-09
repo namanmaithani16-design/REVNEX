@@ -86,6 +86,7 @@ check_url "/favicon.svg"                     200 page
 check_url "/api/v1/health"                   200 any
 check_url "/api/v1/auth/me"                  401 any    # no token
 check_url "/api/v1/does-not-exist"           404 any
+check_url "/api/v1/auth/login"               405 any    # token endpoints' own location (GET is refused)
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures security-header check(s) failed."

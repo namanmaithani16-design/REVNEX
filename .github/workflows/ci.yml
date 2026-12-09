@@ -232,6 +232,13 @@ jobs:
           fi
       - name: Security headers through the frontend proxy
         run: bash infrastructure/check-security-headers.sh http://127.0.0.1:3000
+      - name: Gzip compression through the frontend proxy
+        env:
+          # Throwaway CI stack only: registers its own user to check that the
+          # token responses (register, login, refresh) are never compressed
+          # and that /auth/me is.
+          REVNEX_CHECK_AUTH_WRITES: "1"
+        run: bash infrastructure/check-compression.sh http://127.0.0.1:3000
       - name: Show logs on failure
         if: failure()
         run: docker compose --profile app logs

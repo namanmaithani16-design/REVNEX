@@ -283,12 +283,14 @@ Implemented controls include the authentication, tenant-isolation and database-r
 
 The frontend's nginx container sends security headers on every response, including error responses and proxied API answers: a same-origin Content-Security-Policy, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy` (defined once in `frontend/security-headers.conf`). CI checks them with `infrastructure/check-security-headers.sh`. They apply only to the Docker frontend (port 3000), not to the Vite development server.
 
+The same container gzip-compresses pages, JavaScript, CSS, SVG and API JSON of 256 bytes or more for browsers that accept it. The responses that carry access or refresh tokens (`/api/v1/auth/register`, `/login`, `/refresh`) are never compressed. CI checks this with `infrastructure/check-compression.sh`.
+
 **REVNEX is not ready for public deployment.** Known gaps include:
 
 - No email delivery, email verification or multi-factor authentication.
 - No HTTPS, secrets manager or production deployment configuration.
 - No live HubSpot or Salesforce verification.
-- The frontend's nginx image still needs work: no `Strict-Transport-Security` (it belongs where HTTPS is terminated, which does not exist yet), and compression is off.
+- The frontend's nginx image has no `Strict-Transport-Security` header (it belongs where HTTPS is terminated, which does not exist yet).
 - No automated dependency vulnerability scanning in CI.
 
 No SOC 2, GDPR or other compliance certification is claimed. The [roadmap](docs/roadmap.md) lists further gaps. No license has been published for this repository yet.
