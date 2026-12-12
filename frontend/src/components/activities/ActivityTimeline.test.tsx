@@ -224,6 +224,272 @@ describe('ActivityTimeline', () => {
   })
 })
 
+/** A request whose answer the test releases itself. */
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+function serverError() {
+  return new AxiosError('x', 'ERR_BAD_RESPONSE', undefined, undefined, {
+    data: { error: { code: 'internal_error', message: 'Boom' } },
+    status: 500,
+    statusText: '',
+    headers: {},
+    config: { headers: new AxiosHeaders() },
+  })
+}
+
+/**
+ * N6-B: an in-memory activity list behind listActivities / deleteActivity, so
+ * deleting really shrinks the total. Records every list request (page and type
+ * filter); the next list request can be held open or made to fail.
+ */
+function fakeActivityApi(count: number) {
+  const store = Array.from({ length: count }, (_, index) =>
+    activity({ id: `a${String(index + 1)}`, title: `Activity ${String(index + 1)}`, description: null }),
+  )
+  const calls: { page: number | undefined; type: string }[] = []
+  let failNext = false
+  let holdNext: ReturnType<typeof deferred<undefined>> | null = null
+  vi.mocked(activityService.listActivities).mockImplementation((filters) => {
+    const pageNumber = filters.page ?? 1
+    calls.push({ page: filters.page, type: filters.activity_type ?? '' })
+    if (failNext) {
+      failNext = false
+      return Promise.reject(serverError())
+    }
+    const matching = store.filter((item) => !filters.activity_type || item.activity_type === filters.activity_type)
+    const answer: Page<Activity> = {
+      items: matching.slice((pageNumber - 1) * TIMELINE_PAGE_SIZE, pageNumber * TIMELINE_PAGE_SIZE),
+      total: matching.length,
+      page: pageNumber,
+      page_size: TIMELINE_PAGE_SIZE,
+    }
+    const held = holdNext
+    holdNext = null
+    return held ? held.promise.then(() => answer) : Promise.resolve(answer)
+  })
+  vi.mocked(activityService.deleteActivity).mockImplementation((id) => {
+    const index = store.findIndex((item) => item.id === id)
+    if (index === -1) return Promise.reject(new Error(`unknown activity ${id}`))
+    store.splice(index, 1)
+    return Promise.resolve()
+  })
+  return {
+    calls,
+    failNextList: () => {
+      failNext = true
+    },
+    holdNextList: () => {
+      const held = deferred<undefined>()
+      holdNext = held
+      return held
+    },
+  }
+}
+
+type User = ReturnType<typeof userEvent.setup>
+
+async function goToPage(user: User, firstTitleOnPage: string) {
+  await user.click(screen.getByRole('button', { name: 'Next page' }))
+  await screen.findByText(firstTitleOnPage)
+}
+
+async function deleteActivityNamed(user: User, title: string) {
+  await user.click(await screen.findByRole('button', { name: `Delete ${title}` }))
+  await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }))
+}
+
+/** A recorded list request: page and type filter ('' = all types). */
+const at = (page: number, type = '') => ({ page, type })
+
+describe('ActivityTimeline page recovery and loading states (N6-B)', () => {
+  function renderTimeline(onChanged: () => void = vi.fn()) {
+    return renderWithAuth(<ActivityTimeline onChanged={onChanged} />, { auth: auth(MEMBER_PERMISSIONS) })
+  }
+
+  it('page 2, 21 → 20: deleting its only activity goes to page 1 and shows it', async () => {
+    const user = userEvent.setup()
+    const onChanged = vi.fn()
+    const api = fakeActivityApi(21)
+    renderTimeline(onChanged)
+    await screen.findByText('Activity 1')
+    await goToPage(user, 'Activity 21')
+    await deleteActivityNamed(user, 'Activity 21')
+
+    expect(await screen.findByText('Activity 1')).toBeInTheDocument()
+    expect(screen.getByText('Activity 20')).toBeInTheDocument()
+    expect(screen.queryByText('Activity 21')).not.toBeInTheDocument()
+    expect(screen.queryByText('No activities yet')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Next page' })).not.toBeInTheDocument() // 20 fit on one page
+    expect(activityService.deleteActivity).toHaveBeenCalledWith('a21')
+    expect(onChanged).toHaveBeenCalledTimes(1)
+    // Exactly one corrective request, for page 1.
+    expect(api.calls).toEqual([at(1), at(2), at(2), at(1)])
+  })
+
+  it('page 3, 41 → 40: goes to page 2, the new last page', async () => {
+    const user = userEvent.setup()
+    const api = fakeActivityApi(41)
+    renderTimeline()
+    await screen.findByText('Activity 1')
+    await goToPage(user, 'Activity 21')
+    await goToPage(user, 'Activity 41')
+    await deleteActivityNamed(user, 'Activity 41')
+
+    expect(await screen.findByText('Activity 21')).toBeInTheDocument()
+    expect(screen.getByText('Activity 40')).toBeInTheDocument()
+    expect(screen.getByText('Page 2 of 2')).toBeInTheDocument()
+    expect(screen.queryByText(/Showing 41/)).not.toBeInTheDocument()
+    expect(api.calls).toEqual([at(1), at(2), at(3), at(3), at(2)])
+  })
+
+  it('keeps the type filter while recovering the page', async () => {
+    const user = userEvent.setup()
+    const api = fakeActivityApi(21) // all calls
+    renderTimeline()
+    await screen.findByText('Activity 1')
+    await user.selectOptions(screen.getByLabelText('Type'), 'call')
+    await waitFor(() => {
+      expect(api.calls.at(-1)).toEqual(at(1, 'call'))
+    })
+    await screen.findByText('Activity 1')
+    await goToPage(user, 'Activity 21')
+    await deleteActivityNamed(user, 'Activity 21')
+
+    expect(await screen.findByText('Activity 1')).toBeInTheDocument()
+    expect(screen.getByLabelText('Type')).toHaveValue('call')
+    expect(api.calls).toEqual([at(1), at(1, 'call'), at(2, 'call'), at(2, 'call'), at(1, 'call')])
+  })
+
+  it('stays on a page that is still valid after the total decreases (page 2, 41 → 40)', async () => {
+    const user = userEvent.setup()
+    const api = fakeActivityApi(41)
+    renderTimeline()
+    await screen.findByText('Activity 1')
+    await goToPage(user, 'Activity 21')
+    await deleteActivityNamed(user, 'Activity 21')
+
+    expect(await screen.findByText('Activity 41')).toBeInTheDocument() // page 2 now starts at the next activity
+    expect(screen.getByText('Page 2 of 2')).toBeInTheDocument()
+    expect(api.calls).toEqual([at(1), at(2), at(2)])
+  })
+
+  it('page 1 becoming empty shows the normal empty state without an extra request', async () => {
+    const user = userEvent.setup()
+    const api = fakeActivityApi(1)
+    renderTimeline()
+    await deleteActivityNamed(user, 'Activity 1')
+
+    expect(await screen.findByText('No activities yet')).toBeInTheDocument()
+    expect(screen.queryByText('Activity 1')).not.toBeInTheDocument()
+    expect(api.calls).toEqual([at(1), at(1)])
+  })
+
+  it('does not correct the page while the reload is still loading; the old list is dimmed', async () => {
+    const user = userEvent.setup()
+    const api = fakeActivityApi(21)
+    renderTimeline()
+    await screen.findByText('Activity 1')
+    await goToPage(user, 'Activity 21')
+    expect(screen.getByText('Activity 21').closest('[aria-busy]')).toHaveAttribute('aria-busy', 'false')
+    const held = api.holdNextList()
+    await deleteActivityNamed(user, 'Activity 21')
+    await waitFor(() => {
+      expect(api.calls).toEqual([at(1), at(2), at(2)])
+    })
+    // The page-2 list shown meanwhile is the previous answer: no page change from it.
+    expect(screen.getByText('Activity 21').closest('[aria-busy]')).toHaveAttribute('aria-busy', 'true')
+    expect(screen.queryByText('No activities yet')).not.toBeInTheDocument()
+    expect(api.calls).toHaveLength(3)
+
+    held.resolve(undefined)
+    expect(await screen.findByText('Activity 1')).toBeInTheDocument()
+    expect(api.calls).toEqual([at(1), at(2), at(2), at(1)])
+  })
+
+  it('does not correct the page after a failed reload, shows no stale rows; retry then recovers', async () => {
+    const user = userEvent.setup()
+    const api = fakeActivityApi(21)
+    renderTimeline()
+    await screen.findByText('Activity 1')
+    await goToPage(user, 'Activity 21')
+    api.failNextList()
+    await deleteActivityNamed(user, 'Activity 21')
+
+    const retry = await screen.findByRole('button', { name: /try again|retry/i })
+    expect(screen.queryByText('Activity 21')).not.toBeInTheDocument()
+    expect(screen.queryByRole('listitem')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Next page' })).not.toBeInTheDocument()
+    expect(screen.queryByText('No activities yet')).not.toBeInTheDocument()
+    expect(api.calls).toEqual([at(1), at(2), at(2)])
+
+    await user.click(retry)
+    expect(await screen.findByText('Activity 1')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /try again|retry/i })).not.toBeInTheDocument()
+    expect(api.calls).toEqual([at(1), at(2), at(2), at(2), at(1)])
+  })
+
+  it('a failed filter change shows only the error, never the previous rows', async () => {
+    const user = userEvent.setup()
+    const api = fakeActivityApi(3)
+    renderTimeline()
+    await screen.findByText('Activity 1')
+    api.failNextList()
+    await user.selectOptions(screen.getByLabelText('Type'), 'email')
+
+    expect(await screen.findByRole('button', { name: /try again|retry/i })).toBeInTheDocument()
+    expect(screen.queryByText('Activity 1')).not.toBeInTheDocument()
+    expect(screen.queryByRole('listitem')).not.toBeInTheDocument()
+    expect(screen.queryByText('No activities yet')).not.toBeInTheDocument()
+  })
+
+  it('never shows the empty state while a new filter is loading', async () => {
+    const user = userEvent.setup()
+    const api = fakeActivityApi(2) // calls only: the email filter matches nothing
+    renderTimeline()
+    await screen.findByText('Activity 1')
+    await user.selectOptions(screen.getByLabelText('Type'), 'email')
+    expect(await screen.findByText('No activities yet')).toBeInTheDocument()
+
+    const held = api.holdNextList()
+    await user.selectOptions(screen.getByLabelText('Type'), 'call')
+    await waitFor(() => {
+      expect(api.calls.at(-1)).toEqual(at(1, 'call'))
+    })
+    // The previous (empty) answer belongs to the email filter: show loading instead.
+    expect(screen.queryByText('No activities yet')).not.toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Loading activities…')
+
+    held.resolve(undefined)
+    expect(await screen.findByText('Activity 1')).toBeInTheDocument()
+    expect(screen.queryByText('No activities yet')).not.toBeInTheDocument()
+  })
+
+  it('a failed delete keeps the current page and does not report a change', async () => {
+    const user = userEvent.setup()
+    const onChanged = vi.fn()
+    const api = fakeActivityApi(21)
+    renderTimeline(onChanged)
+    await screen.findByText('Activity 1')
+    await goToPage(user, 'Activity 21')
+    vi.mocked(activityService.deleteActivity).mockRejectedValueOnce(serverError())
+    await deleteActivityNamed(user, 'Activity 21')
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    })
+    expect(screen.getByText('Activity 21')).toBeInTheDocument()
+    expect(screen.getByText('Page 2 of 2')).toBeInTheDocument()
+    expect(onChanged).not.toHaveBeenCalled()
+    expect(api.calls).toEqual([at(1), at(2)])
+  })
+})
+
 describe('ActivityForm', () => {
   it('shows direction and duration only where they apply', async () => {
     const user = userEvent.setup()

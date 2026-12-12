@@ -80,7 +80,22 @@ export function ActivityTimeline({ links, showOwnerFilter = false, onChanged }: 
       [page, type, q, owner, from, to, companyId, contactId, leadId, opportunityId],
     ),
   )
-  const { data, error, reload } = query
+  const { data, error, isLoading, reload } = query
+
+  const failed = error !== null
+  const showList = !failed && data !== null && data.items.length > 0
+  const showPagination = !failed && data !== null && data.total > TIMELINE_PAGE_SIZE
+
+  // The timeline shrank under the current page (e.g. its last activity was
+  // deleted): go to the last page that still exists, keeping the filters. Only
+  // from a completed, successful answer for the CURRENT page (never from a
+  // previous one while loading, never after an error), and only ever to a
+  // smaller page, so this cannot loop: the new page starts a request, and
+  // isLoading stays true until it answers.
+  if (!failed && !isLoading && data !== null && data.items.length === 0 && page > 1) {
+    const lastPage = Math.max(1, Math.ceil(data.total / TIMELINE_PAGE_SIZE))
+    if (lastPage < page) setPage(lastPage)
+  }
 
   // Any change of filters starts again at page 1.
   function filterSetter<T>(set: (value: T) => void) {
@@ -176,96 +191,104 @@ export function ActivityTimeline({ links, showOwnerFilter = false, onChanged }: 
         </div>
       )}
 
-      {error !== null && <ErrorState error={error} onRetry={reload} />}
-      {!data && error === null && <LoadingBlock label="Loading activities…" />}
-      {data?.total === 0 && (
+      {/* useApiQuery keeps the PREVIOUS answer while a new one loads and after a
+          failure. Nothing is shown next to an error; while loading, the previous
+          list is dimmed (aria-busy) and an empty state is never shown, because
+          both belong to the previous filter or page. */}
+      {failed && <ErrorState error={error} onRetry={reload} />}
+      {!failed && (!data || (isLoading && data.items.length === 0)) && <LoadingBlock label="Loading activities…" />}
+      {!failed && !isLoading && data?.total === 0 && (
         <EmptyState
           icon={History}
           title="No activities yet"
           description="Calls, meetings, emails and notes appear here, newest first."
         />
       )}
-      {data && data.items.length > 0 && (
-        <ol className="divide-y divide-navy-700/60 rounded-lg border border-navy-700">
-          {data.items.map((activity) => {
-            const Icon = ACTIVITY_ICON[activity.activity_type]
-            if (editing === activity.id) {
-              return (
-                <li key={activity.id} className="p-4">
-                  <ActivityForm
-                    activity={activity}
-                    fixedLinks={links}
-                    onCancel={() => {
-                      setEditing(null)
-                    }}
-                    onSaved={() => {
-                      setEditing(null)
-                      notify('Activity saved.')
-                      reload()
-                      onChanged?.()
-                    }}
-                  />
-                </li>
-              )
-            }
-            return (
-              <li key={activity.id} className="flex gap-3 p-4">
-                <span className="mt-0.5 rounded-full bg-navy-800 p-2 ring-1 ring-inset ring-navy-600">
-                  <Icon aria-hidden="true" className="size-4 text-blue-400" />
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-slate-100">{activity.title}</span>
-                    <Badge tone="neutral">{ACTIVITY_TYPE_LABEL[activity.activity_type]}</Badge>
-                    {activity.is_scheduled && <Badge tone="info">Scheduled</Badge>}
-                    {activity.source !== 'manual' && <Badge tone="neutral">{activity.source}</Badge>}
-                  </div>
-                  <p className="mt-0.5 text-xs text-slate-400">
-                    {[
-                      formatDateTime(activity.occurred_at),
-                      activity.direction === 'inbound' ? 'Inbound' : activity.direction === 'outbound' ? 'Outbound' : null,
-                      activity.duration_minutes !== null ? `${String(activity.duration_minutes)} min` : null,
-                      activity.owner_user_id ? `Owner: ${memberName(members.data, activity.owner_user_id)}` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </p>
-                  {activity.description && (
-                    <p className="mt-2 whitespace-pre-line text-sm text-slate-300">{activity.description}</p>
-                  )}
-                </div>
-                <div className="flex shrink-0 items-start gap-1">
-                  {canEdit(activity) && (
-                    <Button
-                      variant="ghost"
-                      aria-label={`Edit ${activity.title}`}
-                      onClick={() => {
-                        setEditing(activity.id)
-                        setCreating(false)
-                      }}
-                    >
-                      Edit
-                    </Button>
-                  )}
-                  {canDelete(activity) && (
-                    <Button
-                      variant="ghost"
-                      aria-label={`Delete ${activity.title}`}
-                      onClick={() => {
-                        setDeleting(activity)
-                      }}
-                    >
-                      Delete
-                    </Button>
-                  )}
-                </div>
-              </li>
-            )
-          })}
-        </ol>
-      )}
-      {data && data.total > TIMELINE_PAGE_SIZE && (
-        <Pagination page={page} pageSize={TIMELINE_PAGE_SIZE} total={data.total} onPageChange={setPage} />
+      {(showList || showPagination) && (
+        <div aria-busy={isLoading} className={isLoading ? 'space-y-4 opacity-60 transition-opacity' : 'space-y-4'}>
+          {showList && (
+            <ol className="divide-y divide-navy-700/60 rounded-lg border border-navy-700">
+              {data.items.map((activity) => {
+                const Icon = ACTIVITY_ICON[activity.activity_type]
+                if (editing === activity.id) {
+                  return (
+                    <li key={activity.id} className="p-4">
+                      <ActivityForm
+                        activity={activity}
+                        fixedLinks={links}
+                        onCancel={() => {
+                          setEditing(null)
+                        }}
+                        onSaved={() => {
+                          setEditing(null)
+                          notify('Activity saved.')
+                          reload()
+                          onChanged?.()
+                        }}
+                      />
+                    </li>
+                  )
+                }
+                return (
+                  <li key={activity.id} className="flex gap-3 p-4">
+                    <span className="mt-0.5 rounded-full bg-navy-800 p-2 ring-1 ring-inset ring-navy-600">
+                      <Icon aria-hidden="true" className="size-4 text-blue-400" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-slate-100">{activity.title}</span>
+                        <Badge tone="neutral">{ACTIVITY_TYPE_LABEL[activity.activity_type]}</Badge>
+                        {activity.is_scheduled && <Badge tone="info">Scheduled</Badge>}
+                        {activity.source !== 'manual' && <Badge tone="neutral">{activity.source}</Badge>}
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-400">
+                        {[
+                          formatDateTime(activity.occurred_at),
+                          activity.direction === 'inbound' ? 'Inbound' : activity.direction === 'outbound' ? 'Outbound' : null,
+                          activity.duration_minutes !== null ? `${String(activity.duration_minutes)} min` : null,
+                          activity.owner_user_id ? `Owner: ${memberName(members.data, activity.owner_user_id)}` : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                      {activity.description && (
+                        <p className="mt-2 whitespace-pre-line text-sm text-slate-300">{activity.description}</p>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-start gap-1">
+                      {canEdit(activity) && (
+                        <Button
+                          variant="ghost"
+                          aria-label={`Edit ${activity.title}`}
+                          onClick={() => {
+                            setEditing(activity.id)
+                            setCreating(false)
+                          }}
+                        >
+                          Edit
+                        </Button>
+                      )}
+                      {canDelete(activity) && (
+                        <Button
+                          variant="ghost"
+                          aria-label={`Delete ${activity.title}`}
+                          onClick={() => {
+                            setDeleting(activity)
+                          }}
+                        >
+                          Delete
+                        </Button>
+                      )}
+                    </div>
+                  </li>
+                )
+              })}
+            </ol>
+          )}
+          {showPagination && (
+            <Pagination page={page} pageSize={TIMELINE_PAGE_SIZE} total={data.total} onPageChange={setPage} />
+          )}
+        </div>
       )}
 
       <ConfirmDialog
