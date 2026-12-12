@@ -7,7 +7,7 @@ import * as organizationService from '../../services/organizationService'
 import * as signalService from '../../services/signalService'
 import { makeAuth, membership, renderWithAuth } from '../../test/renderWithAuth'
 import { buyingSignal, signalPage } from '../../test/signalFixtures'
-import type { Member } from '../../types/api'
+import type { BuyingSignal, Member, Page } from '../../types/api'
 import { SignalsPanel } from './SignalsPanel'
 
 vi.mock('../../services/signalService')
@@ -33,6 +33,25 @@ function httpError(status: number): AxiosError {
     headers: {},
     config,
   })
+}
+
+/** A request whose answer the test releases (or fails) itself. */
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+/** The always-mounted count next to the panel title (looked up inside the Signals panel only). */
+function countRegion(): HTMLElement {
+  const panel = screen.getByRole('region', { name: 'Signals' })
+  const region = panel.querySelector<HTMLElement>('[aria-live="polite"]')
+  if (!region) throw new Error('no count region in the Signals panel')
+  return region
 }
 
 beforeEach(() => {
@@ -133,6 +152,79 @@ describe('SignalsPanel', () => {
     renderPanel()
     await userEvent.click(await screen.findByRole('button', { name: 'Try again' }))
     expect(await screen.findByText('Back again')).toBeInTheDocument()
+  })
+
+  // N5: useApiQuery keeps the previous answer while the next one loads.
+  it('never shows the previous total under a newly selected filter; the new count follows its own answer', async () => {
+    renderPanel()
+    await screen.findByText('12 active signals')
+    const next = deferred<Page<BuyingSignal>>()
+    vi.mocked(signalService.listSignals).mockReturnValueOnce(next.promise)
+    await userEvent.selectOptions(screen.getByLabelText('Status'), 'dismissed')
+    await waitFor(() => {
+      expect(lastParams()).toEqual({ status: 'dismissed', page: 1, page_size: 10 })
+    })
+
+    // Loading: no count at all (neither "12 dismissed" nor the old "12 active"); the old list is dimmed and busy.
+    expect(countRegion()).toBeEmptyDOMElement()
+    const list = screen.getByRole('list', { name: 'Buying signals list' })
+    expect(list.parentElement).toHaveAttribute('aria-busy', 'true')
+    expect(list.parentElement).toHaveClass('opacity-60')
+
+    next.resolve(
+      signalPage([buyingSignal({ id: 's9', reason: 'Dismissed one', status: 'dismissed', effective_status: 'dismissed' })], 3),
+    )
+    expect(await screen.findByText('Dismissed one')).toBeInTheDocument()
+    expect(countRegion()).toHaveTextContent(/^3 dismissed signals$/)
+    expect(screen.queryByText('Newest')).not.toBeInTheDocument()
+    expect(screen.getByRole('list', { name: 'Buying signals list' }).parentElement).toHaveAttribute('aria-busy', 'false')
+  })
+
+  it('shows no empty state while the next filter loads, only a loading placeholder', async () => {
+    vi.mocked(signalService.listSignals).mockResolvedValue(signalPage([]))
+    renderPanel('/?signals_status=resolved')
+    expect(await screen.findByText('No signals match these filters')).toBeInTheDocument()
+    expect(countRegion()).toHaveTextContent(/^0 resolved signals$/)
+    const next = deferred<Page<BuyingSignal>>()
+    vi.mocked(signalService.listSignals).mockReturnValueOnce(next.promise)
+    await userEvent.selectOptions(screen.getByLabelText('Status'), 'all')
+    await waitFor(() => {
+      expect(lastParams()).toEqual({ status: 'all', page: 1, page_size: 10 })
+    })
+
+    expect(screen.queryByText('No signals match these filters')).not.toBeInTheDocument()
+    expect(screen.queryByText('No active buying signals')).not.toBeInTheDocument()
+    expect(screen.getByRole('status', { name: 'Loading buying signals…' })).toHaveAttribute('aria-busy', 'true')
+    expect(countRegion()).toBeEmptyDOMElement()
+
+    next.resolve(signalPage([buyingSignal({ reason: 'Arrived' })], 1))
+    expect(await screen.findByText('Arrived')).toBeInTheDocument()
+    expect(countRegion()).toHaveTextContent(/^1 signal$/)
+    expect(screen.queryByRole('status', { name: 'Loading buying signals…' })).not.toBeInTheDocument()
+  })
+
+  it('after a failed filter change shows only the error; retry restores the list and its count', async () => {
+    renderPanel()
+    await screen.findByText('12 active signals')
+    vi.mocked(signalService.listSignals)
+      .mockRejectedValueOnce(new Error('down'))
+      .mockResolvedValueOnce(
+        signalPage([buyingSignal({ id: 'x1', reason: 'Expired one', effective_status: 'expired', is_expired: true })], 4),
+      )
+    await userEvent.selectOptions(screen.getByLabelText('Status'), 'expired')
+
+    const retry = await screen.findByRole('button', { name: 'Try again' })
+    expect(screen.queryByRole('list', { name: 'Buying signals list' })).not.toBeInTheDocument()
+    expect(screen.queryByText('Newest')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Next page' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/No .*signals/)).not.toBeInTheDocument()
+    expect(countRegion()).toBeEmptyDOMElement()
+
+    await userEvent.click(retry)
+    expect(await screen.findByText('Expired one')).toBeInTheDocument()
+    expect(countRegion()).toHaveTextContent(/^4 expired signals$/)
+    expect(lastParams()).toEqual({ status: 'expired', page: 1, page_size: 10 })
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument()
   })
 
   it('explains a 422 and a 403', async () => {

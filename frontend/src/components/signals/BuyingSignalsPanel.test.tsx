@@ -66,6 +66,20 @@ function page(items: BuyingSignal[]): Page<BuyingSignal> {
   return { items, total: items.length, page: 1, page_size: 20 }
 }
 
+/** A request whose answer the test releases itself. */
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+/** The element marking the shown list as current or loading. */
+function busyWrapper(itemName: string): Element | null {
+  return screen.getByRole('listitem', { name: itemName }).closest('[aria-busy]')
+}
+
 function auth(permissions: string[]) {
   return makeAuth({ memberships: [membership({ permissions })] })
 }
@@ -233,6 +247,78 @@ describe('BuyingSignalsPanel', () => {
     renderWithAuth(<BuyingSignalsPanel companyId="c1" accountOwnerId={null} />, { auth: auth(MEMBER) })
     await user.click(await screen.findByRole('button', { name: 'Try again' }))
     expect(await screen.findByRole('listitem', { name: 'Budget confirmed signal' })).toBeInTheDocument()
+  })
+
+  // N5: useApiQuery keeps the previous answer while the next one loads and after a failure.
+  it('dims the previous list while a new filter loads and shows the empty state only for its own answer', async () => {
+    const user = userEvent.setup()
+    vi.mocked(signalService.listCompanySignals).mockResolvedValue(page([signal()]))
+    renderWithAuth(<BuyingSignalsPanel companyId="c1" accountOwnerId={null} />, { auth: auth(MEMBER) })
+    await screen.findByRole('listitem', { name: 'Budget confirmed signal' })
+    expect(busyWrapper('Budget confirmed signal')).toHaveAttribute('aria-busy', 'false')
+
+    const next = deferred<Page<BuyingSignal>>()
+    vi.mocked(signalService.listCompanySignals).mockReturnValueOnce(next.promise)
+    await user.selectOptions(screen.getByLabelText('Show'), 'dismissed')
+    await waitFor(() => {
+      expect(signalService.listCompanySignals).toHaveBeenLastCalledWith('c1', { status: 'dismissed', page: 1 }, expect.any(AbortSignal))
+    })
+    const wrapper = busyWrapper('Budget confirmed signal')
+    expect(wrapper).toHaveAttribute('aria-busy', 'true')
+    expect(wrapper).toHaveClass('opacity-60')
+    expect(screen.queryByText(/^No .*signals$/)).not.toBeInTheDocument()
+
+    next.resolve(page([]))
+    expect(await screen.findByText('No dismissed signals')).toBeInTheDocument()
+    expect(screen.queryByRole('listitem', { name: 'Budget confirmed signal' })).not.toBeInTheDocument()
+  })
+
+  it('shows a loading block, never the previous empty state, while the next filter loads', async () => {
+    const user = userEvent.setup()
+    vi.mocked(signalService.listCompanySignals).mockResolvedValue(page([]))
+    renderWithAuth(<BuyingSignalsPanel companyId="c1" accountOwnerId={null} />, { auth: auth(MEMBER) })
+    expect(await screen.findByText('No active buying signals')).toBeInTheDocument()
+
+    const next = deferred<Page<BuyingSignal>>()
+    vi.mocked(signalService.listCompanySignals).mockReturnValueOnce(next.promise)
+    await user.selectOptions(screen.getByLabelText('Show'), 'all')
+    await waitFor(() => {
+      expect(signalService.listCompanySignals).toHaveBeenLastCalledWith('c1', { status: 'all', page: 1 }, expect.any(AbortSignal))
+    })
+    expect(screen.queryByText('No active buying signals')).not.toBeInTheDocument()
+    expect(screen.queryByText('No signals')).not.toBeInTheDocument()
+    expect(screen.getByText('Loading buying signals…')).toBeInTheDocument()
+
+    next.resolve(page([signal()]))
+    expect(await screen.findByRole('listitem', { name: 'Budget confirmed signal' })).toBeInTheDocument()
+    expect(screen.queryByText('Loading buying signals…')).not.toBeInTheDocument()
+    expect(busyWrapper('Budget confirmed signal')).toHaveAttribute('aria-busy', 'false')
+  })
+
+  it('after a failed filter change shows only the error (no previous list, empty state or pagination); retry restores', async () => {
+    const user = userEvent.setup()
+    vi.mocked(signalService.listCompanySignals).mockResolvedValue({ items: [signal()], total: 45, page: 1, page_size: 20 })
+    renderWithAuth(<BuyingSignalsPanel companyId="c1" accountOwnerId={null} />, { auth: auth(MEMBER) })
+    await screen.findByRole('listitem', { name: 'Budget confirmed signal' })
+    expect(screen.getByRole('button', { name: 'Next page' })).toBeInTheDocument()
+
+    vi.mocked(signalService.listCompanySignals)
+      .mockRejectedValueOnce(conflict())
+      .mockResolvedValueOnce(
+        page([signal({ id: 'r1', signal_type: 'funding', status: 'resolved', effective_status: 'resolved' })]),
+      )
+    await user.selectOptions(screen.getByLabelText('Show'), 'resolved')
+
+    const retry = await screen.findByRole('button', { name: 'Try again' })
+    expect(screen.queryByRole('listitem', { name: 'Budget confirmed signal' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Next page' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/^No .*signals$/)).not.toBeInTheDocument()
+
+    await user.click(retry)
+    expect(await screen.findByRole('listitem', { name: 'Funding signal' })).toBeInTheDocument()
+    expect(signalService.listCompanySignals).toHaveBeenLastCalledWith('c1', { status: 'resolved', page: 1 }, expect.any(AbortSignal))
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('listitem', { name: 'Budget confirmed signal' })).not.toBeInTheDocument()
   })
 })
 

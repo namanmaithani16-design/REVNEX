@@ -170,6 +170,11 @@ function SignalsPanelBody({ members }: { members: Member[] | null }) {
     setFilters({ status: DEFAULT_SIGNAL_STATUS, type: null, severity: null, source: null })
   }
 
+  // useApiQuery keeps the PREVIOUS answer while a new one loads. Its total and its
+  // emptiness belong to the previous filters, so they are shown only once the
+  // answer for the current filters has arrived (the list itself is dimmed meanwhile).
+  const current = error === null && !isLoading ? data : null
+
   return (
     <Panel headingLevel={3}
       title="Signals"
@@ -177,7 +182,7 @@ function SignalsPanelBody({ members }: { members: Member[] | null }) {
       action={
         // Always mounted, so screen readers announce the new count after a filter change.
         <span aria-live="polite" className="text-xs text-slate-400">
-          {data && error === null ? countText(data.total, status) : ''}
+          {current ? countText(current.total, status) : ''}
         </span>
       }
     >
@@ -187,10 +192,12 @@ function SignalsPanelBody({ members }: { members: Member[] | null }) {
       </p>
 
       {error !== null && <ListError error={error} onRetry={reload} onClear={clear} />}
-      {error === null && !data && <PanelSkeleton label="Loading buying signals…" rows={4} />}
-      {error === null && data?.items.length === 0 && (
+      {error === null && (!data || (isLoading && data.items.length === 0)) && (
+        <PanelSkeleton label="Loading buying signals…" rows={4} />
+      )}
+      {current?.items.length === 0 && (
         <EmptyList
-          data={data}
+          data={current}
           filtered={isFilteredBeyondDefault(filters)}
           onFirstPage={() => {
             setFilters({ page: 1 })

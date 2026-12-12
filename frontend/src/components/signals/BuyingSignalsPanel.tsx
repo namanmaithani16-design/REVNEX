@@ -53,12 +53,16 @@ export function BuyingSignalsPanel({ companyId, accountOwnerId }: { companyId: s
   const [busy, setBusy] = useState(false)
   const [historyOf, setHistoryOf] = useState<string | null>(null)
 
-  const { data, error, reload } = useApiQuery(
+  const { data, error, isLoading, reload } = useApiQuery(
     useCallback(
       (signal: AbortSignal) => listCompanySignals(companyId, { status, page }, signal),
       [companyId, status, page],
     ),
   )
+
+  const failed = error !== null
+  const showList = !failed && data !== null && data.items.length > 0
+  const showPagination = !failed && data !== null && data.total > SIGNALS_PAGE_SIZE
 
   // UI convenience only: the API enforces the same rule.
   const canChange = (signal: BuyingSignal) =>
@@ -128,106 +132,114 @@ export function BuyingSignalsPanel({ companyId, accountOwnerId }: { companyId: s
         </div>
       )}
 
-      {error !== null && <ErrorState error={error} onRetry={reload} />}
-      {!data && error === null && <LoadingBlock label="Loading buying signals…" />}
-      {data?.total === 0 && (
+      {/* useApiQuery keeps the PREVIOUS answer while a new one loads and after a
+          failure. Nothing is shown next to an error; while loading, the previous
+          list is dimmed (aria-busy) and an empty state is never shown, because
+          both belong to the previous filter or page. */}
+      {failed && <ErrorState error={error} onRetry={reload} />}
+      {!failed && (!data || (isLoading && data.items.length === 0)) && <LoadingBlock label="Loading buying signals…" />}
+      {!failed && !isLoading && data?.total === 0 && (
         <EmptyState
           icon={Radar}
           title={status === 'active' ? 'No active buying signals' : `No ${status === 'all' ? '' : `${status} `}signals`}
           description="Record evidence that this company may be ready to buy, such as a confirmed budget or a new champion."
         />
       )}
-      {data && data.items.length > 0 && (
-        <ul className="divide-y divide-navy-700/60 rounded-lg border border-navy-700">
-          {data.items.map((signal) => {
-            const link = safeHttpUrl(signal.evidence_url)
-            const actions = canChange(signal) ? ACTIONS_FROM[signal.effective_status] : []
-            return (
-              <li key={signal.id} className="p-4" aria-label={`${signalTypeLabel(signal.signal_type)} signal`}>
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-slate-100">{signalTypeLabel(signal.signal_type)}</span>
-                    <Badge tone={SEVERITY_TONE[signal.severity]}>{`${signal.severity} severity`}</Badge>
-                    <Badge tone="neutral">{`${signal.confidence} confidence`}</Badge>
-                    <Badge tone={STATUS_TONE[signal.effective_status]}>{STATUS_LABEL[signal.effective_status]}</Badge>
-                    <Badge tone={signal.source === 'manual' ? 'neutral' : 'info'}>
-                      {signal.source === 'manual' ? 'Manual' : 'Automatic'}
-                    </Badge>
-                  </div>
-                  <div className="flex shrink-0 gap-1">
-                    {actions.map((action) => (
-                      <Button
-                        key={action}
-                        variant="ghost"
-                        onClick={() => {
-                          setPending({ signal, action })
-                          setReason('')
-                        }}
+      {(showList || showPagination) && (
+        <div aria-busy={isLoading} className={isLoading ? 'space-y-4 opacity-60 transition-opacity' : 'space-y-4'}>
+          {showList && (
+            <ul className="divide-y divide-navy-700/60 rounded-lg border border-navy-700">
+              {data.items.map((signal) => {
+                const link = safeHttpUrl(signal.evidence_url)
+                const actions = canChange(signal) ? ACTIONS_FROM[signal.effective_status] : []
+                return (
+                  <li key={signal.id} className="p-4" aria-label={`${signalTypeLabel(signal.signal_type)} signal`}>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-slate-100">{signalTypeLabel(signal.signal_type)}</span>
+                        <Badge tone={SEVERITY_TONE[signal.severity]}>{`${signal.severity} severity`}</Badge>
+                        <Badge tone="neutral">{`${signal.confidence} confidence`}</Badge>
+                        <Badge tone={STATUS_TONE[signal.effective_status]}>{STATUS_LABEL[signal.effective_status]}</Badge>
+                        <Badge tone={signal.source === 'manual' ? 'neutral' : 'info'}>
+                          {signal.source === 'manual' ? 'Manual' : 'Automatic'}
+                        </Badge>
+                      </div>
+                      <div className="flex shrink-0 gap-1">
+                        {actions.map((action) => (
+                          <Button
+                            key={action}
+                            variant="ghost"
+                            onClick={() => {
+                              setPending({ signal, action })
+                              setReason('')
+                            }}
+                          >
+                            {ACTION_LABEL[action]}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+                    <p className="mt-2 text-sm whitespace-pre-line text-slate-300">{signal.reason}</p>
+                    {signal.source === 'derived' && (
+                      <ul aria-label="Evidence" className="mt-1 space-y-0.5 text-xs text-slate-400">
+                        {evidenceSummary(signal.signal_type, signal.evidence).map((line) => (
+                          <li key={line}>{line}</li>
+                        ))}
+                        <li className="text-slate-500">
+                          Detected automatically by {signal.model_version ?? 'a rule'} from data in REVNEX
+                        </li>
+                      </ul>
+                    )}
+                    <p className="mt-1 text-xs text-slate-500">
+                      {[
+                        `Observed ${formatDate(signal.observed_at)}`,
+                        signal.last_observed_at && signal.last_observed_at !== signal.observed_at
+                          ? `Last seen ${formatDate(signal.last_observed_at)}`
+                          : null,
+                        signal.expires_at
+                          ? `${signal.is_expired ? 'Expired' : 'Expires'} ${formatDate(signal.expires_at)}`
+                          : null,
+                        signal.opportunity_name ? `Opportunity: ${signal.opportunity_name}` : null,
+                        signal.created_by_user_id ? `By ${memberName(members.data, signal.created_by_user_id)}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
+                    {link && (
+                      <a
+                        href={link}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        className="mt-1 inline-block max-w-full truncate text-xs text-blue-400 hover:text-blue-300"
                       >
-                        {ACTION_LABEL[action]}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-                <p className="mt-2 text-sm whitespace-pre-line text-slate-300">{signal.reason}</p>
-                {signal.source === 'derived' && (
-                  <ul aria-label="Evidence" className="mt-1 space-y-0.5 text-xs text-slate-400">
-                    {evidenceSummary(signal.signal_type, signal.evidence).map((line) => (
-                      <li key={line}>{line}</li>
-                    ))}
-                    <li className="text-slate-500">
-                      Detected automatically by {signal.model_version ?? 'a rule'} from data in REVNEX
-                    </li>
-                  </ul>
-                )}
-                <p className="mt-1 text-xs text-slate-500">
-                  {[
-                    `Observed ${formatDate(signal.observed_at)}`,
-                    signal.last_observed_at && signal.last_observed_at !== signal.observed_at
-                      ? `Last seen ${formatDate(signal.last_observed_at)}`
-                      : null,
-                    signal.expires_at
-                      ? `${signal.is_expired ? 'Expired' : 'Expires'} ${formatDate(signal.expires_at)}`
-                      : null,
-                    signal.opportunity_name ? `Opportunity: ${signal.opportunity_name}` : null,
-                    signal.created_by_user_id ? `By ${memberName(members.data, signal.created_by_user_id)}` : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </p>
-                {link && (
-                  <a
-                    href={link}
-                    target="_blank"
-                    rel="noreferrer noopener"
-                    className="mt-1 inline-block max-w-full truncate text-xs text-blue-400 hover:text-blue-300"
-                  >
-                    Evidence: {new URL(link).hostname}
-                  </a>
-                )}
-                {signal.status !== 'active' && signal.status_reason && (
-                  <p className="mt-1 text-xs text-slate-500">
-                    {STATUS_LABEL[signal.status]}: “{signal.status_reason}”
-                  </p>
-                )}
-                <button
-                  type="button"
-                  className="mt-2 text-xs text-slate-400 hover:text-slate-200"
-                  aria-expanded={historyOf === signal.id}
-                  onClick={() => {
-                    setHistoryOf(historyOf === signal.id ? null : signal.id)
-                  }}
-                >
-                  {historyOf === signal.id ? 'Hide history' : 'Show history'}
-                </button>
-                {historyOf === signal.id && <SignalHistory signalId={signal.id} members={members.data} />}
-              </li>
-            )
-          })}
-        </ul>
-      )}
-      {data && data.total > SIGNALS_PAGE_SIZE && (
-        <Pagination page={page} pageSize={SIGNALS_PAGE_SIZE} total={data.total} onPageChange={setPage} />
+                        Evidence: {new URL(link).hostname}
+                      </a>
+                    )}
+                    {signal.status !== 'active' && signal.status_reason && (
+                      <p className="mt-1 text-xs text-slate-500">
+                        {STATUS_LABEL[signal.status]}: “{signal.status_reason}”
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      className="mt-2 text-xs text-slate-400 hover:text-slate-200"
+                      aria-expanded={historyOf === signal.id}
+                      onClick={() => {
+                        setHistoryOf(historyOf === signal.id ? null : signal.id)
+                      }}
+                    >
+                      {historyOf === signal.id ? 'Hide history' : 'Show history'}
+                    </button>
+                    {historyOf === signal.id && <SignalHistory signalId={signal.id} members={members.data} />}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+          {showPagination && (
+            <Pagination page={page} pageSize={SIGNALS_PAGE_SIZE} total={data.total} onPageChange={setPage} />
+          )}
+        </div>
       )}
 
       <ConfirmDialog
