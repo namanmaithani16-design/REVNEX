@@ -80,6 +80,69 @@ function busyWrapper(itemName: string): Element | null {
   return screen.getByRole('listitem', { name: itemName }).closest('[aria-busy]')
 }
 
+/**
+ * N6-A: an in-memory signal list behind listCompanySignals / changeSignalStatus,
+ * so dismissing really shrinks the total. Records every list request; the next
+ * list request can be held open or made to fail.
+ */
+function fakeSignalApi(count: number) {
+  const store = Array.from({ length: count }, (_, index) =>
+    signal({ id: `s${String(index + 1)}`, reason: `Reason ${String(index + 1)}` }),
+  )
+  const calls: { status: string; page: number }[] = []
+  let failNext = false
+  let holdNext: ReturnType<typeof deferred<undefined>> | null = null
+  vi.mocked(signalService.listCompanySignals).mockImplementation((_companyId, { status, page: pageNumber }) => {
+    calls.push({ status, page: pageNumber })
+    if (failNext) {
+      failNext = false
+      return Promise.reject(conflict())
+    }
+    const matching = store.filter((item) => status === 'all' || item.effective_status === status)
+    const answer: Page<BuyingSignal> = {
+      items: matching.slice((pageNumber - 1) * 20, pageNumber * 20),
+      total: matching.length,
+      page: pageNumber,
+      page_size: 20,
+    }
+    const held = holdNext
+    holdNext = null
+    return held ? held.promise.then(() => answer) : Promise.resolve(answer)
+  })
+  vi.mocked(signalService.changeSignalStatus).mockImplementation((id) => {
+    const target = store.find((item) => item.id === id)
+    if (!target) return Promise.reject(new Error(`unknown signal ${id}`))
+    target.status = 'dismissed'
+    target.effective_status = 'dismissed'
+    return Promise.resolve(target)
+  })
+  return {
+    calls,
+    failNextList: () => {
+      failNext = true
+    },
+    holdNextList: () => {
+      const held = deferred<undefined>()
+      holdNext = held
+      return held
+    },
+  }
+}
+
+async function goToPage(user: ReturnType<typeof userEvent.setup>, firstReasonOnPage: string) {
+  await user.click(screen.getByRole('button', { name: 'Next page' }))
+  await screen.findByText(firstReasonOnPage)
+}
+
+async function dismiss(user: ReturnType<typeof userEvent.setup>, reason: string) {
+  const item = (await screen.findByText(reason)).closest('li[aria-label]')
+  if (!(item instanceof HTMLElement)) throw new Error(`no signal item for ${reason}`)
+  await user.click(within(item).getByRole('button', { name: 'Dismiss' }))
+  await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Dismiss' }))
+}
+
+const active = (page: number) => ({ status: 'active', page })
+
 function auth(permissions: string[]) {
   return makeAuth({ memberships: [membership({ permissions })] })
 }
@@ -319,6 +382,121 @@ describe('BuyingSignalsPanel', () => {
     expect(signalService.listCompanySignals).toHaveBeenLastCalledWith('c1', { status: 'resolved', page: 1 }, expect.any(AbortSignal))
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument()
     expect(screen.queryByRole('listitem', { name: 'Budget confirmed signal' })).not.toBeInTheDocument()
+  })
+})
+
+describe('BuyingSignalsPanel page recovery (N6-A)', () => {
+  function renderPanel() {
+    return renderWithAuth(<BuyingSignalsPanel companyId="c1" accountOwnerId={null} />, { auth: auth(MEMBER) })
+  }
+
+  it('page 2, 21 → 20: dismissing its only signal goes to page 1 and shows it', async () => {
+    const user = userEvent.setup()
+    const api = fakeSignalApi(21)
+    renderPanel()
+    await screen.findByText('Reason 1')
+    await goToPage(user, 'Reason 21')
+    await dismiss(user, 'Reason 21')
+
+    expect(await screen.findByText('Reason 1')).toBeInTheDocument()
+    expect(screen.getByText('Reason 20')).toBeInTheDocument()
+    expect(screen.queryByText('Reason 21')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Next page' })).not.toBeInTheDocument() // 20 fit on one page
+    // Exactly one corrective request, for page 1, with the status kept.
+    expect(api.calls).toEqual([active(1), active(2), active(2), active(1)])
+  })
+
+  it('page 3, 41 → 40: goes to page 2, the new last page', async () => {
+    const user = userEvent.setup()
+    const api = fakeSignalApi(41)
+    renderPanel()
+    await screen.findByText('Reason 1')
+    await goToPage(user, 'Reason 21')
+    await goToPage(user, 'Reason 41')
+    await dismiss(user, 'Reason 41')
+
+    expect(await screen.findByText('Reason 21')).toBeInTheDocument()
+    expect(screen.getByText('Reason 40')).toBeInTheDocument()
+    expect(screen.getByText('Page 2 of 2')).toBeInTheDocument()
+    expect(screen.queryByText(/Showing 41/)).not.toBeInTheDocument()
+    expect(api.calls).toEqual([active(1), active(2), active(3), active(3), active(2)])
+  })
+
+  it('stays on a page that is still valid after the total decreases (page 2, 41 → 40)', async () => {
+    const user = userEvent.setup()
+    const api = fakeSignalApi(41)
+    renderPanel()
+    await screen.findByText('Reason 1')
+    await goToPage(user, 'Reason 21')
+    await dismiss(user, 'Reason 21')
+
+    expect(await screen.findByText('Reason 41')).toBeInTheDocument() // page 2 now starts at the next signal
+    expect(screen.getByText('Page 2 of 2')).toBeInTheDocument()
+    expect(api.calls).toEqual([active(1), active(2), active(2)])
+  })
+
+  it('page 1 becoming empty shows the normal empty state without an extra request', async () => {
+    const user = userEvent.setup()
+    const api = fakeSignalApi(1)
+    renderPanel()
+    await dismiss(user, 'Reason 1')
+
+    expect(await screen.findByText('No active buying signals')).toBeInTheDocument()
+    expect(api.calls).toEqual([active(1), active(1)])
+  })
+
+  it('does not correct the page while the reload is still loading', async () => {
+    const user = userEvent.setup()
+    const api = fakeSignalApi(21)
+    renderPanel()
+    await screen.findByText('Reason 1')
+    await goToPage(user, 'Reason 21')
+    const held = api.holdNextList()
+    await dismiss(user, 'Reason 21')
+    await waitFor(() => {
+      expect(api.calls).toEqual([active(1), active(2), active(2)])
+    })
+    // The page-2 list shown meanwhile is the previous answer: no page change from it.
+    expect(screen.getByText('Reason 21').closest('[aria-busy]')).toHaveAttribute('aria-busy', 'true')
+    expect(api.calls).toHaveLength(3)
+
+    held.resolve(undefined)
+    expect(await screen.findByText('Reason 1')).toBeInTheDocument()
+    expect(api.calls).toEqual([active(1), active(2), active(2), active(1)])
+  })
+
+  it('does not correct the page after a failed reload; retry then recovers', async () => {
+    const user = userEvent.setup()
+    const api = fakeSignalApi(21)
+    renderPanel()
+    await screen.findByText('Reason 1')
+    await goToPage(user, 'Reason 21')
+    api.failNextList()
+    await dismiss(user, 'Reason 21')
+
+    const retry = await screen.findByRole('button', { name: 'Try again' })
+    expect(screen.queryByText('Reason 21')).not.toBeInTheDocument()
+    expect(screen.queryByText(/^No .*signals$/)).not.toBeInTheDocument()
+    expect(api.calls).toEqual([active(1), active(2), active(2)])
+
+    await user.click(retry)
+    expect(await screen.findByText('Reason 1')).toBeInTheDocument()
+    expect(api.calls).toEqual([active(1), active(2), active(2), active(2), active(1)])
+  })
+
+  it('a status change from page 2 still starts at page 1 with the new status', async () => {
+    const user = userEvent.setup()
+    const api = fakeSignalApi(21)
+    renderPanel()
+    await screen.findByText('Reason 1')
+    await goToPage(user, 'Reason 21')
+    await user.selectOptions(screen.getByLabelText('Show'), 'all')
+
+    await waitFor(() => {
+      expect(api.calls.at(-1)).toEqual({ status: 'all', page: 1 })
+    })
+    expect(await screen.findByText('Reason 1')).toBeInTheDocument()
+    expect(api.calls).toEqual([active(1), active(2), { status: 'all', page: 1 }])
   })
 })
 

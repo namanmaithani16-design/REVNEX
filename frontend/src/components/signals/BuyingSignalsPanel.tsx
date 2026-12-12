@@ -64,6 +64,16 @@ export function BuyingSignalsPanel({ companyId, accountOwnerId }: { companyId: s
   const showList = !failed && data !== null && data.items.length > 0
   const showPagination = !failed && data !== null && data.total > SIGNALS_PAGE_SIZE
 
+  // The list shrank under the current page (e.g. its last signal was dismissed):
+  // go to the last page that still exists. Only from a completed, successful
+  // answer for the CURRENT page (never from a previous one while loading, never
+  // after an error), and only ever to a smaller page, so this cannot loop: the
+  // new page starts a request, and isLoading stays true until it answers.
+  if (!failed && !isLoading && data !== null && data.items.length === 0 && page > 1) {
+    const lastPage = Math.max(1, Math.ceil(data.total / SIGNALS_PAGE_SIZE))
+    if (lastPage < page) setPage(lastPage)
+  }
+
   // UI convenience only: the API enforces the same rule.
   const canChange = (signal: BuyingSignal) =>
     can('signals:update_any') ||

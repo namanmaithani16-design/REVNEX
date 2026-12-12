@@ -60,6 +60,36 @@ function httpError(status: number, body: unknown): AxiosError {
   })
 }
 
+/** A request whose answer the test releases itself. */
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+/** The always-mounted count next to the panel title (looked up inside the Suggestions panel only). */
+function countRegion(): HTMLElement {
+  const panel = screen.getByRole('region', { name: 'Suggestions' })
+  const region = panel.querySelector<HTMLElement>('[aria-live="polite"]')
+  if (!region) throw new Error('no count region in the Suggestions panel')
+  return region
+}
+
+/** Holds the NEXT getNextActions request open; returns its release. */
+function holdNextRequest() {
+  const next = deferred<NextActionsPage>()
+  vi.mocked(intelligenceService.getNextActions).mockReturnValueOnce(next.promise)
+  return next
+}
+
+async function waitForRequests(count: number) {
+  await waitFor(() => {
+    expect(intelligenceService.getNextActions).toHaveBeenCalledTimes(count)
+  })
+}
+
 beforeEach(() => {
   vi.mocked(intelligenceService.getNextActions).mockResolvedValue(page())
 })
@@ -189,6 +219,96 @@ describe('NextActionsPanel', () => {
     renderPanel()
     await userEvent.click(await screen.findByRole('button', { name: 'Try again' }))
     expect(await screen.findByText('Reply to Acme')).toBeInTheDocument()
+  })
+
+  // N6-A: useApiQuery keeps the previous answer while the next one loads.
+  it('hides the previous count while a category change loads, then shows the new one', async () => {
+    renderPanel()
+    await screen.findByText('Reply to Acme')
+    expect(countRegion()).toHaveTextContent(/^12 suggestions$/)
+    const next = holdNextRequest()
+    await userEvent.selectOptions(screen.getByLabelText('Category'), 'signals')
+    await waitForRequests(2)
+
+    expect(countRegion()).toBeEmptyDOMElement()
+    const list = screen.getByRole('list', { name: 'Suggested next actions' })
+    expect(list.parentElement).toHaveAttribute('aria-busy', 'true')
+    expect(list.parentElement).toHaveClass('opacity-60')
+
+    next.resolve(page({ items: [nextAction('review_signal', 'company', 'c2', 'Review the funding signal', 'current')], total: 4 }))
+    expect(await screen.findByText('Review the funding signal')).toBeInTheDocument()
+    expect(countRegion()).toHaveTextContent(/^4 suggestions$/)
+    expect(screen.getByRole('list', { name: 'Suggested next actions' }).parentElement).toHaveAttribute('aria-busy', 'false')
+  })
+
+  it('hides the previous count while an owner change loads', async () => {
+    renderPanel()
+    await screen.findByText('Reply to Acme')
+    const next = holdNextRequest()
+    await userEvent.selectOptions(screen.getByLabelText('Owner'), 'me')
+    await waitForRequests(2)
+    expect(countRegion()).toBeEmptyDOMElement()
+
+    next.resolve(page({ total: 7 }))
+    await waitFor(() => {
+      expect(countRegion()).toHaveTextContent(/^7 suggestions$/)
+    })
+  })
+
+  it('shows no empty state while the next filter loads, only the loading placeholder', async () => {
+    vi.mocked(intelligenceService.getNextActions).mockResolvedValue(page({ items: [], total: 0, not_computed: 0 }))
+    renderPanel('/?actions_category=ownership')
+    expect(await screen.findByText('No suggestions match these filters')).toBeInTheDocument()
+    expect(countRegion()).toHaveTextContent(/^0 suggestions$/)
+    const next = holdNextRequest()
+    await userEvent.selectOptions(screen.getByLabelText('Category'), '')
+    await waitForRequests(2)
+
+    expect(screen.queryByText('No suggestions match these filters')).not.toBeInTheDocument()
+    expect(screen.queryByText(/^No suggestions/)).not.toBeInTheDocument()
+    expect(screen.getByRole('status', { name: 'Loading next actions…' })).toHaveAttribute('aria-busy', 'true')
+    expect(countRegion()).toBeEmptyDOMElement()
+
+    next.resolve(page())
+    expect(await screen.findByText('Reply to Acme')).toBeInTheDocument()
+    expect(countRegion()).toHaveTextContent(/^12 suggestions$/)
+    expect(screen.queryByRole('status', { name: 'Loading next actions…' })).not.toBeInTheDocument()
+  })
+
+  it('after a failed filter change shows only the error; retry restores the list, count and note', async () => {
+    vi.mocked(intelligenceService.getNextActions).mockResolvedValue(page({ not_computed: 3 }))
+    renderPanel()
+    await screen.findByText(/3 accounts or deals have no computed priority yet/)
+    vi.mocked(intelligenceService.getNextActions)
+      .mockRejectedValueOnce(new Error('down'))
+      .mockResolvedValueOnce(page({ total: 5, not_computed: 2 }))
+    await userEvent.selectOptions(screen.getByLabelText('Category'), 'signals')
+
+    const retry = await screen.findByRole('button', { name: 'Try again' })
+    expect(screen.queryByRole('list', { name: 'Suggested next actions' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Next page' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/^No suggestions/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/no computed priority yet/)).not.toBeInTheDocument()
+    expect(countRegion()).toBeEmptyDOMElement()
+
+    await userEvent.click(retry)
+    expect(await screen.findByText('Reply to Acme')).toBeInTheDocument()
+    expect(countRegion()).toHaveTextContent(/^5 suggestions$/)
+    expect(screen.getByText(/2 accounts or deals have no computed priority yet/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument()
+  })
+
+  it('shows the not-computed note only for the completed current answer', async () => {
+    vi.mocked(intelligenceService.getNextActions).mockResolvedValue(page({ not_computed: 3 }))
+    renderPanel()
+    expect(await screen.findByText(/3 accounts or deals have no computed priority yet/)).toBeInTheDocument()
+    const next = holdNextRequest()
+    await userEvent.selectOptions(screen.getByLabelText('Owner'), 'me')
+    await waitForRequests(2)
+    expect(screen.queryByText(/no computed priority yet/)).not.toBeInTheDocument()
+
+    next.resolve(page({ not_computed: 5 }))
+    expect(await screen.findByText(/5 accounts or deals have no computed priority yet/)).toBeInTheDocument()
   })
 
   it('explains an unsupported code (422) and offers to clear the filters', async () => {

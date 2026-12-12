@@ -173,6 +173,11 @@ export function NextActionsPanel({ members }: { members: Member[] | null }) {
   )
 
   const filtered = category !== null || owner !== null
+  // useApiQuery keeps the PREVIOUS answer while a new one loads. Its total, its
+  // emptiness and its not-computed note belong to the previous filters or page,
+  // so they are shown only once the answer for the current ones has arrived
+  // (the list itself is dimmed meanwhile).
+  const current = error === null && !isLoading ? data : null
   const clear = () => {
     setFilters({ category: null, owner: null })
   }
@@ -187,7 +192,7 @@ export function NextActionsPanel({ members }: { members: Member[] | null }) {
       action={
         // Always mounted, so screen readers announce the new count after a filter change.
         <span aria-live="polite" className="text-xs text-slate-400">
-          {data && error === null ? plural(data.total, 'suggestion') : ''}
+          {current ? plural(current.total, 'suggestion') : ''}
         </span>
       }
     >
@@ -215,10 +220,12 @@ export function NextActionsPanel({ members }: { members: Member[] | null }) {
       <p className="mb-3 text-xs text-slate-400">{OWNER_SEMANTICS}</p>
 
       {error !== null && <ListError error={error} onRetry={reload} onClear={clear} />}
-      {error === null && !data && <PanelSkeleton label="Loading next actions…" rows={4} />}
-      {error === null && data?.items.length === 0 && (
+      {error === null && (!data || (isLoading && data.items.length === 0)) && (
+        <PanelSkeleton label="Loading next actions…" rows={4} />
+      )}
+      {current?.items.length === 0 && (
         <EmptyList
-          data={data}
+          data={current}
           filtered={filtered}
           onFirstPage={() => {
             setFilters({ page: 1 })
@@ -245,10 +252,10 @@ export function NextActionsPanel({ members }: { members: Member[] | null }) {
           </div>
         </div>
       )}
-      {error === null && data && data.not_computed > 0 && data.items.length > 0 && (
+      {current && current.not_computed > 0 && current.items.length > 0 && (
         <p className="mt-6 text-xs text-slate-400">
-          {notComputedText(data.not_computed)} {data.not_computed === 1 ? 'has' : 'have'} no
-          computed priority yet, so {data.not_computed === 1 ? 'it contributes' : 'they contribute'} no suggestions here.
+          {notComputedText(current.not_computed)} {current.not_computed === 1 ? 'has' : 'have'} no
+          computed priority yet, so {current.not_computed === 1 ? 'it contributes' : 'they contribute'} no suggestions here.
         </p>
       )}
     </Panel>
