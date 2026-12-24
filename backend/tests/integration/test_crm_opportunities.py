@@ -12,6 +12,7 @@ ruff reports as redefinitions (F811); that is expected here.
 
 # ruff: noqa: F811
 
+import asyncio
 import dataclasses
 import logging
 import uuid
@@ -20,10 +21,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from app.db.session import Database
+from app.modules.contacts.models import Contact
 from app.modules.integrations import ingestion
 from app.modules.integrations.jobs import IntegrationRuntime
 from app.modules.integrations.models import (
@@ -263,7 +265,7 @@ async def test_hubspot_incremental_update_clears_and_keeps_fields_correctly(
     assert after["stage"] is None  # explicitly empty in HubSpot -> cleared
     assert after["status"] == "won" and after["actual_close_date"] == "2026-11-20"
     assert after["expected_close_date"] == "2027-03-31"  # not provided again: kept
-    # Incremental (search) results carry no associations: the links are kept.
+    # Links are read again by every sync: unchanged in HubSpot, unchanged here.
     assert after["company_id"] == before["company_id"]
     assert after["contact_id"] == before["contact_id"]
 
@@ -424,6 +426,192 @@ async def test_records_moved_to_an_unknown_company_are_unlinked_then_restored(
     assert (await _opps(ada, cid))["Deal d1"]["company_id"] == globex
     again = (await sync(ada, cid, worker, sync_type="full", object_types=["company"]))[0]
     assert "restored" not in (again["error_summary"] or "")  # idempotent
+
+
+async def test_incremental_syncs_link_new_deals_and_follow_removed_links(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker
+) -> None:
+    ada: Actor = await register("ada")
+    _company_and_contact(crm)
+    _deal(crm, "d0", EARLIER)
+    cid = (await connect_hubspot(ada, crm))["id"]
+    await sync(ada, cid, worker, sync_type="full")
+    crm.hubspot.calls.clear()
+    # Created AFTER the first sync: no full sync is needed any more.
+    first, second = NOW - timedelta(hours=2), NOW - timedelta(hours=1)
+    for deal_id in ("d1", "d2"):
+        _deal(crm, deal_id, first, _company=["c1", "c2"], _primary="c2", _contact="p1")
+    await _deal_job(ada, cid, worker, sync_type="incremental")
+    assert ("GET", "/crm/v3/objects/deals") not in crm.hubspot.calls  # really incremental
+    globex, acme = await _company_id(ada, "Globex"), await _company_id(ada, "Acme")
+    deals = await _opps(ada, cid)
+    assert {deals[f"Deal {d}"]["company_id"] for d in ("d1", "d2")} == {globex}
+    assert deals["Deal d1"]["contact_id"] == (await _contact(ada))["id"]
+
+    # A user picks a company for d2, HubSpot agrees; then it removes all associations.
+    chosen = await ada.patch(f"{OPPS}/{deals['Deal d2']['id']}", json={"company_id": acme})
+    assert chosen.status_code == 200
+    _deal(crm, "d2", second - timedelta(minutes=30), _company="c1", _contact="p1")
+    await _deal_job(ada, cid, worker, sync_type="incremental")
+    for deal_id in ("d1", "d2"):
+        _deal(crm, deal_id, second)
+    await _deal_job(ada, cid, worker, sync_type="incremental")
+    deals = await _opps(ada, cid)
+    assert (deals["Deal d1"]["company_id"], deals["Deal d1"]["contact_id"]) == (None, None)
+    assert deals["Deal d2"]["company_id"] == acme
+
+
+async def test_failed_links_are_read_again_and_deleted_choices_follow_the_crm(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker, database: Database
+) -> None:
+    ada: Actor = await register("ada")
+    _company_and_contact(crm)
+    _deal(crm, "d1", EARLIER, _company="c1")
+    cid = (await connect_hubspot(ada, crm))["id"]
+    await sync(ada, cid, worker, sync_type="full")
+    acme, globex = await _company_id(ada, "Acme"), await _company_id(ada, "Globex")
+    changed = NOW - timedelta(hours=2)
+    _deal(crm, "d1", changed, _company="c2")
+    crm.hubspot.association_errors = {"d1": 99}
+    job = await _deal_job(ada, cid, worker, sync_type="incremental")
+    assert "association_unknown:company: 1" in (job["error_summary"] or "")
+    deal = (await _opps(ada, cid))["Deal d1"]
+    assert deal["company_id"] == acme  # kept
+    held = await _cursor(database, cid)
+    assert held is not None and held <= changed
+    crm.hubspot.association_errors = {}
+    await _deal_job(ada, cid, worker, sync_type="incremental")
+    assert (await _opps(ada, cid))["Deal d1"]["company_id"] == globex
+
+    # A user picks Acme (seen by a sync), then Acme is deleted: HubSpot is followed again.
+    url = f"{OPPS}/{deal['id']}"
+    assert (await ada.patch(url, json={"company_id": acme})).status_code == 200
+    await _deal_job(ada, cid, worker)
+    assert (await _opps(ada, cid))["Deal d1"]["company_id"] == acme
+    assert (await ada.delete(f"/api/v1/companies/{acme}")).status_code == 204
+    await _deal_job(ada, cid, worker)
+    assert (await _opps(ada, cid))["Deal d1"]["company_id"] == globex
+
+
+async def test_every_sync_order_ends_with_the_same_links(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker
+) -> None:
+    ada: Actor = await register("ada")
+    person = {"firstname": "Ada", "lastname": "Lovelace", "email": "ada@acme.com"}
+    crm.hubspot.put("companies", "c1", EARLIER, name="Acme", domain="acme.com")
+    crm.hubspot.put("contacts", "p1", EARLIER, **person, associatedcompanyid="c1")
+    _deal(crm, "d1", EARLIER, _company="c1", _contact="p1")
+    cid = (await connect_hubspot(ada, crm))["id"]
+    for kind in ("deal", "contact", "company"):  # the worst order, one job each
+        jobs = await sync(ada, cid, worker, sync_type="incremental", object_types=[kind])
+        assert jobs[0]["status"] == "completed"
+    acme, contact = await _company_id(ada, "Acme"), await _contact(ada)
+    deal = (await _opps(ada, cid))["Deal d1"]
+    assert contact["company_id"] == acme
+    assert (deal["company_id"], deal["contact_id"]) == (acme, contact["id"])
+
+
+async def test_many_waiting_deals_are_restored_although_one_fails(
+    register: Callable[..., Any],
+    crm: FakeCRM,
+    worker: IntegrationWorker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ada: Actor = await register("ada")
+    monkeypatch.setattr(ingestion, "RESTORE_BATCH_SIZE", 3)
+    for index in range(7):
+        _deal(crm, f"d{index}", EARLIER, _contact="p1")
+    cid = (await connect_hubspot(ada, crm))["id"]
+    await _deal_job(ada, cid, worker)
+    original = ingestion.IngestionEngine._restore_link
+    failing = {(await _opps(ada, cid))["Deal d2"]["id"]}
+
+    async def flaky(self: ingestion.IngestionEngine, kind: Any, mapping_id: uuid.UUID) -> bool:
+        restored = await original(self, kind, mapping_id)
+        mapping = await self.session.get(ExternalRecordMapping, mapping_id)
+        if mapping is not None and str(mapping.internal_record_id) in failing:
+            # A real database error AFTER the link was written: undone by the savepoint.
+            await self.session.execute(text("SELECT 1 / 0"))
+        return restored
+
+    monkeypatch.setattr(ingestion.IngestionEngine, "_restore_link", flaky)
+    crm.hubspot.put("contacts", "p1", EARLIER, firstname="Ada", lastname="Lovelace")
+    job = (await sync(ada, cid, worker, sync_type="full", object_types=["contact"]))[0]
+    assert job["status"] == "completed"
+    assert "restored 6 contact link(s)" in (job["error_summary"] or "")
+    assert "link_restore_failed:contact: 1 (e.g. d2)" in (job["error_summary"] or "")
+    linked = {name for name, opp in (await _opps(ada, cid)).items() if opp["contact_id"]}
+    assert len(linked) == 6 and "Deal d2" not in linked
+
+    failing.clear()  # the next contact sync restores the last one
+    await sync(ada, cid, worker, sync_type="incremental", object_types=["contact"])
+    assert (await _opps(ada, cid))["Deal d2"]["contact_id"] is not None
+
+
+async def test_a_duplicate_email_does_not_hold_the_cursor(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker, database: Database
+) -> None:
+    ada: Actor = await register("ada")
+    for person in ("p1", "p2"):
+        crm.hubspot.put(
+            "contacts",
+            person,
+            EARLIER,
+            firstname="A",
+            lastname=person,
+            email=f"{person}@acme.com",
+        )
+    cid = (await connect_hubspot(ada, crm))["id"]
+    await sync(ada, cid, worker, sync_type="full", object_types=["contact"])
+    changed = NOW - timedelta(hours=2)
+    crm.hubspot.put(
+        "contacts",
+        "p1",
+        changed,
+        firstname="Ada",
+        lastname="p1",
+        email="p2@acme.com",
+    )
+    crm.hubspot.put("contacts", "p3", NOW - timedelta(hours=1), firstname="A", lastname="p3")
+    job = (await sync(ada, cid, worker, sync_type="incremental", object_types=["contact"]))[0]
+    assert job["status"] == "completed" and job["records_failed"] == 0
+    assert "duplicate_value:email: 1" in (job["error_summary"] or "")
+    people = {c["last_name"]: c for c in (await ada.get("/api/v1/contacts")).json()["items"]}
+    assert (people["p1"]["first_name"], people["p1"]["email"]) == ("Ada", "p1@acme.com")
+    async with database.session_factory() as session:
+        value = await session.scalar(
+            select(SyncCursor.cursor_value).where(
+                SyncCursor.integration_connection_id == uuid.UUID(cid),
+                SyncCursor.object_type == "contact",
+            )
+        )
+    assert value is not None and datetime.fromisoformat(value) > changed
+
+
+async def test_a_contact_edited_during_a_sync_keeps_the_edit(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker, database: Database
+) -> None:
+    ada: Actor = await register("ada")
+    person = {"firstname": "Ada", "lastname": "Lovelace"}
+    crm.hubspot.put("contacts", "p1", EARLIER, **person, jobtitle="Engineer")
+    cid = (await connect_hubspot(ada, crm))["id"]
+    await sync(ada, cid, worker, sync_type="full", object_types=["contact"])
+    contact_id = uuid.UUID((await _contact(ada))["id"])
+    crm.hubspot.put("contacts", "p1", NOW, **person, jobtitle="CTO")
+    async with database.session_factory() as session:
+        # An edit in REVNEX that is not committed yet: the sync must wait for it.
+        await session.execute(
+            update(Contact).where(Contact.id == contact_id).values(job_title="Founder")
+        )
+        running = asyncio.create_task(
+            sync(ada, cid, worker, sync_type="incremental", object_types=["contact"])
+        )
+        await asyncio.sleep(1)
+        assert not running.done()
+        await session.commit()
+    job = (await running)[0]
+    assert job["conflicts"] == 1
+    assert (await _contact(ada))["job_title"] == "Founder"
 
 
 async def test_restoring_links_stays_inside_the_organization(

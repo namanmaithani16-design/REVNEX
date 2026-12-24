@@ -21,7 +21,8 @@ others):
    if it differs, the user changed it and REVNEX keeps the user's value
    (counted as a *conflict*) until both sides hold the same value again.
    A field the CRM did not send, or sent unusable, is left alone; one it sent
-   empty is cleared. A record deleted in REVNEX is not re-created.
+   empty is cleared. A record deleted in REVNEX is not re-created. A new
+   email / domain that another REVNEX record holds is reported, not applied.
 5. Deals / opportunities (Sprint 4A-2) become REVNEX **opportunities**,
    mapped through the same ``external_record_mappings`` table. Only
    opportunities created by THIS connection's sync are ever updated (never a
@@ -30,16 +31,18 @@ others):
    replaced together, so a user edit can never be half-overwritten. Missing
    fields are left alone, explicitly empty ones are cleared, and an update
    older than the one already applied is ignored (out-of-order protection).
-6. **Company links** (contacts and deals, Sprint N7-02.1): a record whose CRM
-   company is not in REVNEX is stored WITHOUT a company, never with the old
-   (now wrong) one. The CRM company id is remembered on the mapping, and
-   ``restore_company_links`` sets the link once that company is imported.
+6. **Links** (the company of contacts and deals, Sprint N7-02.1; the contact of
+   deals, N7-02.2): a record whose CRM company / contact is not in REVNEX is
+   stored WITHOUT it, never with the old (now wrong) one. The CRM id is
+   remembered on the mapping, and ``restore_links`` sets the link once that
+   record is imported. A link the CRM could not be asked for is left alone.
    Legacy rows staged in ``external_objects`` (Sprint 3) are kept untouched.
 
 Running the same sync twice changes nothing the second time (idempotent):
 mappings are unique per external id and unchanged values are not rewritten.
 """
 
+import logging
 import re
 import uuid
 from collections import Counter
@@ -51,7 +54,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import and_, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -75,10 +78,16 @@ from app.modules.signals.detection import detect_opportunity_signals, opportunit
 from app.modules.signals.rules import ChangeRef
 from app.schemas.common import normalize_domain
 
+logger = logging.getLogger(__name__)
+
 MAX_SAMPLE_IDS = 10
 # Key in ``ExternalRecordMapping.synced_values`` (not a REVNEX field): the CRM
 # id of the company this record belongs to while that company is not in REVNEX.
 PENDING_COMPANY = "pending_company_external_id"
+PENDING_CONTACT = "pending_contact_external_id"  # the same, for a deal's contact
+# How long a deal whose links could not be read is read again by every sync.
+# Bounded: a deal HubSpot can never answer for must not hold the cursor forever.
+LINK_RETRY_WINDOW = timedelta(hours=24)
 RESTORE_BATCH_SIZE = 200
 
 
@@ -106,7 +115,7 @@ class IngestionStats:
     failed: int = 0
     conflicts: int = 0
     linked_existing: int = 0
-    company_links_restored: int = 0
+    links_restored: Counter[str] = field(default_factory=Counter)  # by linked type
     reasons: Counter[str] = field(default_factory=Counter)
     samples: dict[str, list[str]] = field(default_factory=dict)
     # Cursor safety: the earliest modification time of a record that failed
@@ -140,8 +149,9 @@ class IngestionStats:
             parts.append(f"kept REVNEX edits on {self.conflicts} field(s)")
         if self.linked_existing:
             parts.append(f"linked {self.linked_existing} existing REVNEX record(s)")
-        if self.company_links_restored:
-            parts.append(f"restored {self.company_links_restored} company link(s)")
+        for kind, restored in sorted(self.links_restored.items()):
+            if restored:
+                parts.append(f"restored {restored} {kind} link(s)")
         return "; ".join(parts)[:4000] or None
 
 
@@ -149,7 +159,7 @@ class IngestionStats:
 
 # Fields the integration manages per internal type (everything else, e.g.
 # lifecycle stage, owner, notes, is REVNEX-only and never touched). The company
-# link of contacts and deals has its own rule: ``_merge_company``.
+# and contact links of contacts and deals have their own rule: ``_merge_link``.
 MANAGED_FIELDS: dict[SyncObjectType, tuple[str, ...]] = {
     SyncObjectType.COMPANY: (
         "name",
@@ -213,8 +223,9 @@ _OPPORTUNITY_GROUPS: tuple[tuple[str, ...], ...] = (
     ("expected_close_date",),
     ("status", "actual_close_date"),
     ("amount", "currency"),
-    ("contact_id",),
 )
+# Unique per organization: another REVNEX record may already hold the CRM's value.
+_UNIQUE_KEYS = {SyncObjectType.COMPANY: "domain", SyncObjectType.CONTACT: "email"}
 _CURRENCY = re.compile(r"^[A-Z]{3}$")
 _MAX_AMOUNT = Decimal("1e16")  # NUMERIC(18, 2)
 _CLOCK_SKEW = timedelta(minutes=5)  # tolerated for CRM creation times
@@ -222,24 +233,59 @@ _TEXT_LIMITS = {"name": 200, "stage": 100, "pipeline": 100}
 
 
 @dataclass(frozen=True, slots=True)
-class CompanyLink:
-    """The company a CRM record says it belongs to."""
+class LinkRule:
+    """How records point to a company or a contact."""
 
-    external_id: str | None  # None: the CRM says "no company"
-    company_id: uuid.UUID | None = None  # None with an external id: unresolved
+    column: str
+    pending: str  # key in ``synced_values`` while the CRM's record is missing
+    chosen: str  # key in ``synced_values``: what a user picked instead of the CRM's
+    model: type[Company] | type[Contact]
+    linked_from: tuple[SyncObjectType, ...]
+
+
+_LINKS = {
+    SyncObjectType.COMPANY: LinkRule(
+        "company_id",
+        PENDING_COMPANY,
+        "chosen_company_id",
+        Company,
+        (SyncObjectType.CONTACT, SyncObjectType.DEAL),
+    ),
+    SyncObjectType.CONTACT: LinkRule(
+        "contact_id", PENDING_CONTACT, "chosen_contact_id", Contact, (SyncObjectType.DEAL,)
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class CrmLink:
+    """The company or contact a CRM record says it belongs to."""
+
+    kind: SyncObjectType
+    external_id: str | None  # None: the CRM says "none"
+    internal_id: uuid.UUID | None = None  # None with an external id: unresolved
     deleted_in_revnex: bool = False
 
     @property
     def unresolved(self) -> bool:
-        return self.external_id is not None and self.company_id is None
+        return self.external_id is not None and self.internal_id is None
 
 
 @dataclass(frozen=True, slots=True)
 class MissingLink:
-    """A record that has just been stored without its CRM company."""
+    """A record that has just been stored without its CRM company / contact."""
 
-    external_id: str
-    deleted_in_revnex: bool  # else: that company was never imported
+    kind: SyncObjectType  # what is missing
+    external_id: str  # of the record that waits
+    deleted_in_revnex: bool  # else: it was never imported
+
+
+@dataclass(frozen=True, slots=True)
+class TakenValue:
+    """A new email / domain that another REVNEX record still holds."""
+
+    value: str
+    outcome: Outcome  # how the rest of the record was counted
 
 
 def _json_value(value: Any) -> Any:
@@ -281,10 +327,12 @@ class IngestionEngine:
         self.organization_id = connection.organization_id
         self.stats = stats
         self.actor_user_id = actor_user_id
-        # Records this batch NEWLY stored without their CRM company (one that
+        # Records this batch NEWLY stored without a CRM link (one that
         # already waited is not repeated). The caller reports them in the same
         # transaction, so a later failure of the job cannot lose the warning.
         self.missing_links: list[MissingLink] = []
+        # (object type, external id) -> value ``settle_taken_values`` tries again.
+        self.taken_values: dict[tuple[SyncObjectType, str], TakenValue] = {}
         # Stored priorities (Sprint 4E-3b.3): collected per record, marked ONCE
         # by ``invalidate_priorities`` just before the batch commit - never
         # inside a record's savepoint, so no priority row lock is ever held
@@ -323,9 +371,56 @@ class IngestionEngine:
             self.stats.note(f"conflict:{constraint}", record.external_id)
             self.stats.retry_later(record.updated_at)
             del self.missing_links[missing_before:]  # rolled back with the record
+            self.taken_values.pop((record.object_type, record.external_id), None)
             outcome = Outcome.FAILED
+        if outcome not in (Outcome.FAILED, Outcome.SKIPPED):
+            self._note_unknown_links(record)
         self.stats.count(outcome)
         return outcome
+
+    def _note_unknown_links(self, record: ExternalRecord) -> None:
+        for kind in record.unknown_links:
+            self.stats.note(f"association_unknown:{kind}", record.external_id)
+        if (
+            record.retry_links
+            and record.updated_at is not None
+            and record.updated_at > datetime.now(UTC) - LINK_RETRY_WINDOW
+        ):
+            self.stats.retry_later(record.updated_at)
+
+    async def settle_taken_values(self) -> None:
+        """Call it after the last record of a batch. A record later in the batch
+        may have given up the email / domain an earlier one needs. If not, the
+        old value stays and the duplicate is reported. It never holds the
+        cursor: reading the record again would not change anything."""
+        for (object_type, external_id), taken in self.taken_values.items():
+            key = _UNIQUE_KEYS[object_type]
+            try:
+                async with self.session.begin_nested():
+                    applied = await self._apply_taken_value(object_type, external_id, key, taken)
+            except IntegrityError:
+                applied = False  # taken again just now
+            if not applied:
+                self.stats.note(f"duplicate_value:{key}", external_id)
+            elif taken.outcome is Outcome.UNCHANGED:
+                self.stats.unchanged -= 1
+                self.stats.updated += 1
+        self.taken_values.clear()
+
+    async def _apply_taken_value(
+        self, object_type: SyncObjectType, external_id: str, key: str, taken: TakenValue
+    ) -> bool:
+        if await self._find_duplicate(object_type, {key: taken.value}) is not None:
+            return False
+        mapping = await self._mapping(object_type, external_id)
+        target = await self._target(object_type, mapping) if mapping else None
+        if mapping is None or target is None:
+            return False
+        setattr(target, key, taken.value)
+        mapping.synced_values = mapping.synced_values | {key: taken.value}
+        await self.session.flush()
+        self._company_changed(object_type, target.id)
+        return True
 
     # --- CRM records ---------------------------------------------------------------------
 
@@ -397,68 +492,72 @@ class IngestionEngine:
         )
         return found
 
-    async def _company_link(self, fields: dict[str, Any]) -> CompanyLink | None:
+    async def _crm_link(self, kind: SyncObjectType, fields: dict[str, Any]) -> CrmLink | None:
         """Where the CRM says this record belongs; None = it did not say."""
-        if "company_external_id" not in fields:
+        field_name = f"{kind.value}_external_id"
+        if field_name not in fields:
             return None
-        external_id = _text(fields["company_external_id"])
+        external_id = _text(fields[field_name])
         if external_id is None:
-            return CompanyLink(None)
-        company_id = await self._resolve_existing(SyncObjectType.COMPANY, external_id)
-        if company_id is not None:
-            return CompanyLink(external_id, company_id)
-        mapping = await self._mapping(SyncObjectType.COMPANY, external_id)
-        return CompanyLink(external_id, deleted_in_revnex=mapping is not None)
+            return CrmLink(kind, None)
+        linked_id = await self._resolve_existing(kind, external_id)
+        if linked_id is not None:
+            return CrmLink(kind, external_id, linked_id)
+        mapping = await self._mapping(kind, external_id)
+        return CrmLink(kind, external_id, deleted_in_revnex=mapping is not None)
 
-    async def _merge_company(
+    async def _merge_link(
         self,
         target: Contact | Opportunity,
         synced: dict[str, Any],
-        link: CompanyLink | None,
+        link: CrmLink | None,
         external_id: str,
     ) -> bool:
-        """Apply the CRM's company link; True if ``target`` changed.
+        """Apply the CRM's company (or contact) link; True if ``target`` changed.
 
-        Updates ``synced`` in place. A link chosen in REVNEX is kept. An
-        unresolved company clears the link (the old one is known to be wrong)
-        and is remembered under ``PENDING_COMPANY``."""
+        Updates ``synced`` in place. A link chosen in REVNEX is kept, also when
+        the CRM names the same record: unlike a field, it is never handed back
+        to the CRM, which could then clear or replace the user's choice. An
+        unresolved one clears the link (the old one is known to be wrong) and
+        is remembered under the rule's ``pending`` key."""
         if link is None:
             return False
-        current = _json_value(target.company_id)
-        incoming = _json_value(link.company_id)
-        last_synced = synced.get("company_id")
-        if (
-            current is None
-            and last_synced is not None
-            and not await self._exists(Company, uuid.UUID(last_synced))
-        ):
-            # The company was deleted in REVNEX, which emptied this link.
-            # Nobody chose "no company" for this record: follow the CRM again.
-            last_synced = None
+        rule = _LINKS[link.kind]
+        current = _json_value(getattr(target, rule.column))
+        incoming = _json_value(link.internal_id)
+        last_synced = synced.get(rule.column)
+        if current is None:
+            for linked_id in (last_synced, synced.get(rule.chosen)):
+                if linked_id and not await self._exists(rule.model, uuid.UUID(linked_id)):
+                    # The linked record (the CRM's or the user's) was deleted in
+                    # REVNEX, which emptied this link. Nobody chose "none" for
+                    # this record: follow the CRM again.
+                    last_synced = None
         if current != last_synced:
             # Chosen in REVNEX (or never managed by the sync): not ours to change.
-            synced.pop(PENDING_COMPANY, None)
-            if not link.unresolved and current == incoming:
-                synced["company_id"] = current  # both sides agree (again)
-            elif "company_id" in synced:
+            synced.pop(rule.pending, None)
+            if current is None:
+                synced.pop(rule.chosen, None)  # the user removed the link
+            elif last_synced is not None:
+                synced[rule.chosen] = current
+            if current != incoming and rule.column in synced:
                 self.stats.conflicts += 1
             return False
+        synced.pop(rule.chosen, None)
         if link.unresolved:
-            self.stats.note(
-                "association_deleted_in_revnex:company"
-                if link.deleted_in_revnex
-                else "association_pending:company",
-                external_id,
-            )
-            if synced.get(PENDING_COMPANY) != link.external_id:
-                self.missing_links.append(MissingLink(external_id, link.deleted_in_revnex))
-            synced[PENDING_COMPANY] = link.external_id
+            reason = "deleted_in_revnex" if link.deleted_in_revnex else "pending"
+            self.stats.note(f"association_{reason}:{link.kind.value}", external_id)
+            if synced.get(rule.pending) != link.external_id:
+                self.missing_links.append(
+                    MissingLink(link.kind, external_id, link.deleted_in_revnex)
+                )
+            synced[rule.pending] = link.external_id
         else:
-            synced.pop(PENDING_COMPANY, None)
-        synced["company_id"] = incoming
+            synced.pop(rule.pending, None)
+        synced[rule.column] = incoming
         if current == incoming:
             return False
-        target.company_id = link.company_id
+        setattr(target, rule.column, link.internal_id)
         return True
 
     async def _find_duplicate(
@@ -490,6 +589,43 @@ class IngestionEngine:
         )
         return linked is not None
 
+    async def _target(
+        self, object_type: SyncObjectType, mapping: ExternalRecordMapping
+    ) -> Company | Contact | Lead | None:
+        model = _MODELS[object_type]
+        query = select(model).where(
+            model.organization_id == self.organization_id,
+            model.id == mapping.internal_record_id,
+        )
+        if object_type is SyncObjectType.CONTACT:
+            # A user editing this contact right now waits for the merge (and
+            # the other way round), so neither change is lost. As for deals. The
+            # duplicate check may have loaded it before it was locked: read again.
+            query = query.with_for_update().execution_options(populate_existing=True)
+        target: Company | Contact | Lead | None = await self.session.scalar(query)
+        return target
+
+    async def _set_aside_taken_value(
+        self,
+        object_type: SyncObjectType,
+        target: Company | Contact | Lead,
+        mapping: ExternalRecordMapping,
+        managed: dict[str, Any],
+    ) -> str | None:
+        """Take a new email / domain out of ``managed`` if another REVNEX record
+        holds it: the database would refuse the whole record, on every sync."""
+        key = _UNIQUE_KEYS.get(object_type)
+        incoming = managed.get(key) if key else None
+        if key is None or incoming is None:
+            return None
+        current = getattr(target, key)
+        if incoming == current or current != mapping.synced_values.get(key):
+            return None  # nothing new, or edited in REVNEX: ``_merge`` keeps it
+        holder = await self._find_duplicate(object_type, managed)
+        if holder is None or holder.id == target.id:
+            return None
+        return str(managed.pop(key))
+
     async def _apply(self, record: ExternalRecord) -> Outcome:
         object_type = record.object_type
         if object_type not in MANAGED_FIELDS:
@@ -502,7 +638,7 @@ class IngestionEngine:
             name: validated[name] for name in MANAGED_FIELDS[object_type] if name in validated
         }
         link = (
-            await self._company_link(record.fields)
+            await self._crm_link(SyncObjectType.COMPANY, record.fields)
             if object_type is SyncObjectType.CONTACT
             else None
         )
@@ -510,23 +646,22 @@ class IngestionEngine:
 
         mapping = await self._mapping(object_type, record.external_id)
         if mapping is not None:
-            target: Company | Contact | Lead | None = await self.session.scalar(
-                select(model).where(
-                    model.organization_id == self.organization_id,
-                    model.id == mapping.internal_record_id,
-                )
-            )
+            target = await self._target(object_type, mapping)
             if target is None:
                 # Deleted in REVNEX: respect that, do not re-create it.
                 self.stats.note("deleted_in_revnex", record.external_id)
                 return Outcome.SKIPPED
             if self._is_stale(record, mapping):
                 return Outcome.UNCHANGED
+            self.taken_values.pop((object_type, record.external_id), None)  # superseded
+            taken = await self._set_aside_taken_value(object_type, target, mapping, managed)
             outcome = self._merge(target, mapping, managed)
-            if isinstance(target, Contact) and await self._merge_mapped_company(
+            if isinstance(target, Contact) and await self._merge_mapped_link(
                 target, mapping, link, record.external_id
             ):
                 outcome = Outcome.UPDATED
+            if taken is not None:
+                self.taken_values[object_type, record.external_id] = TakenValue(taken, outcome)
             if record.updated_at is not None:
                 mapping.external_updated_at = record.updated_at
             mapping.last_synced_at = datetime.now(UTC)
@@ -544,7 +679,7 @@ class IngestionEngine:
                 return Outcome.FAILED
             synced = self._fill_empty(duplicate, managed)
             if isinstance(duplicate, Contact):
-                await self._merge_company(duplicate, synced, link, record.external_id)
+                await self._merge_link(duplicate, synced, link, record.external_id)
             self._add_mapping(record, object_type, duplicate.id, synced)
             self.stats.linked_existing += 1
             await self.session.flush()
@@ -558,7 +693,7 @@ class IngestionEngine:
         new = model(**create_values, **extra, created_by_user_id=self.actor_user_id)
         synced = {k: _json_value(v) for k, v in managed.items() if v is not None}
         if isinstance(new, Contact):
-            await self._merge_company(new, synced, link, record.external_id)
+            await self._merge_link(new, synced, link, record.external_id)
         self.session.add(new)
         await self.session.flush()
         self._add_mapping(record, object_type, new.id, synced)
@@ -581,15 +716,15 @@ class IngestionEngine:
         if object_type is SyncObjectType.COMPANY:
             self.priorities.companies(internal_id)
 
-    async def _merge_mapped_company(
+    async def _merge_mapped_link(
         self,
         target: Contact | Opportunity,
         mapping: ExternalRecordMapping,
-        link: CompanyLink | None,
+        link: CrmLink | None,
         external_id: str,
     ) -> bool:
         synced = dict(mapping.synced_values)
-        changed = await self._merge_company(target, synced, link, external_id)
+        changed = await self._merge_link(target, synced, link, external_id)
         if synced != mapping.synced_values:
             mapping.synced_values = synced
         return changed
@@ -670,7 +805,10 @@ class IngestionEngine:
         incoming = await self._opportunity_incoming(record)
         if incoming is None:
             return Outcome.FAILED
-        link = await self._company_link(record.fields)
+        links = [
+            await self._crm_link(SyncObjectType.COMPANY, record.fields),
+            await self._crm_link(SyncObjectType.CONTACT, record.fields),
+        ]
         # The CRM's own creation time (Sprint 4D-3): kept OUT of the merge
         # groups and synced_values; filled once, never REVNEX's import time.
         created = self._external_created_at(record)
@@ -699,7 +837,8 @@ class IngestionEngine:
                 external_created_at=created,
             )
             synced = {key: _json_value(value) for key, value in incoming.items()}
-            await self._merge_company(opportunity, synced, link, record.external_id)
+            for link in links:
+                await self._merge_link(opportunity, synced, link, record.external_id)
             self.session.add(opportunity)
             await self.session.flush()
             # Remember every value the sync provided (also explicit empties), so
@@ -755,8 +894,9 @@ class IngestionEngine:
             self.session, target.currency, incoming.get("currency")
         )
         outcome = self._merge_groups(target, mapping, incoming)
-        if await self._merge_mapped_company(target, mapping, link, record.external_id):
-            outcome = Outcome.UPDATED
+        for link in links:
+            if await self._merge_mapped_link(target, mapping, link, record.external_id):
+                outcome = Outcome.UPDATED
         if outcome is Outcome.UPDATED:
             target.change_revision += 1
         if created is not None:
@@ -871,7 +1011,7 @@ class IngestionEngine:
             current = tuple(_json_value(getattr(target, name)) for name in group)
             new = tuple(_json_value(incoming[name]) for name in group)
             if not all(name in synced for name in group):
-                # Never written by the sync (e.g. a company link resolved later):
+                # Never written by the sync (e.g. a property the CRM did not send):
                 # fill it only if REVNEX has nothing there.
                 if all(value is None for value in current) and new != current:
                     for name in group:
@@ -999,18 +1139,7 @@ class IngestionEngine:
         elif close_date_known:
             out["expected_close_date"] = close_date
 
-        # The company link is merged separately (``_merge_company``).
-        if "contact_external_id" in fields:
-            external_contact = _text(fields["contact_external_id"])
-            if external_contact is None:
-                out["contact_id"] = None  # the CRM says: no association
-            else:
-                contact_id = await self._resolve_existing(SyncObjectType.CONTACT, external_contact)
-                if contact_id is None:
-                    # Not imported (yet): leave the link alone; a later sync fills it.
-                    self.stats.note("association_pending:contact", ext)
-                else:
-                    out["contact_id"] = contact_id
+        # Company and contact links are merged separately (``_merge_link``).
         return out
 
     async def _resolve_existing(self, kind: SyncObjectType, external_id: str) -> uuid.UUID | None:
@@ -1034,56 +1163,69 @@ class IngestionEngine:
         )
         return found is not None
 
-    # --- restoring company links ----------------------------------------------------------
+    # --- restoring links --------------------------------------------------------------------
 
-    async def restore_company_links(self, after: uuid.UUID | None = None) -> uuid.UUID | None:
-        """One batch of contacts / deals of THIS connection that wait for a
-        company which now exists. Call it after companies were synced.
+    async def restore_links(
+        self, kind: SyncObjectType, after: uuid.UUID | None = None
+    ) -> uuid.UUID | None:
+        """One batch of records of THIS connection that wait for a company (or
+        contact) which now exists. Call it after records of ``kind`` were synced.
 
         Returns where the next batch starts, or None when done. Idempotent: a
-        restored record no longer waits."""
+        restored record no longer waits. One that fails is reported, keeps
+        waiting and never stops the others."""
+        rule = _LINKS[kind]
         waiting = aliased(ExternalRecordMapping)
-        company_mapping = aliased(ExternalRecordMapping)
+        wanted = aliased(ExternalRecordMapping)
         query = (
-            select(waiting.id)
+            select(waiting.id, waiting.external_record_id)
             .join(
-                company_mapping,
+                wanted,
                 and_(
-                    company_mapping.organization_id == waiting.organization_id,
-                    company_mapping.integration_connection_id == waiting.integration_connection_id,
-                    company_mapping.object_type == SyncObjectType.COMPANY.value,
-                    company_mapping.external_record_id
-                    == func.jsonb_extract_path_text(waiting.synced_values, PENDING_COMPANY),
+                    wanted.organization_id == waiting.organization_id,
+                    wanted.integration_connection_id == waiting.integration_connection_id,
+                    wanted.object_type == kind.value,
+                    wanted.external_record_id
+                    == func.jsonb_extract_path_text(waiting.synced_values, rule.pending),
                 ),
             )
             .join(
-                Company,
+                rule.model,
                 and_(
-                    Company.organization_id == company_mapping.organization_id,
-                    Company.id == company_mapping.internal_record_id,
+                    rule.model.organization_id == wanted.organization_id,
+                    rule.model.id == wanted.internal_record_id,
                 ),
             )
             .where(
                 waiting.organization_id == self.organization_id,
                 waiting.integration_connection_id == self.connection.id,
-                waiting.object_type.in_((SyncObjectType.CONTACT.value, SyncObjectType.DEAL.value)),
+                waiting.object_type.in_([linked.value for linked in rule.linked_from]),
             )
             .order_by(waiting.id)
             .limit(RESTORE_BATCH_SIZE)
         )
         if after is not None:
             query = query.where(waiting.id > after)
-        ids = list(await self.session.scalars(query))
-        for mapping_id in ids:
+        rows = list(await self.session.execute(query))
+        for mapping_id, external_id in rows:
             try:
                 async with self.session.begin_nested():
-                    restored = await self._restore_company_link(mapping_id)
-            except IntegrityError:
-                continue  # e.g. the company was deleted just now: keep waiting
-            self.stats.company_links_restored += restored
-        return ids[-1] if len(ids) == RESTORE_BATCH_SIZE else None
+                    restored = await self._restore_link(kind, mapping_id)
+            except Exception as exc:
+                if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+                    raise  # no connection left to continue with
+                # Its SAVEPOINT rolled back, so it still waits: the next sync tries again.
+                logger.warning(
+                    "CRM link not restored",
+                    extra={"link": kind.value, "error_type": type(exc).__name__},
+                )
+                self.stats.note(f"link_restore_failed:{kind.value}", external_id)
+                continue
+            self.stats.links_restored[kind.value] += restored
+        return rows[-1][0] if len(rows) == RESTORE_BATCH_SIZE else None
 
-    async def _restore_company_link(self, mapping_id: uuid.UUID) -> bool:
+    async def _restore_link(self, kind: SyncObjectType, mapping_id: uuid.UUID) -> bool:
+        rule = _LINKS[kind]
         mapping: ExternalRecordMapping | None = await self.session.scalar(
             select(ExternalRecordMapping).where(
                 ExternalRecordMapping.organization_id == self.organization_id,
@@ -1091,11 +1233,11 @@ class IngestionEngine:
                 ExternalRecordMapping.id == mapping_id,
             )
         )
-        external_company = mapping.synced_values.get(PENDING_COMPANY) if mapping else None
-        if mapping is None or external_company is None:
+        external_id = mapping.synced_values.get(rule.pending) if mapping else None
+        if mapping is None or external_id is None:
             return False
-        company_id = await self._resolve_existing(SyncObjectType.COMPANY, external_company)
-        if company_id is None:
+        linked_id = await self._resolve_existing(kind, external_id)
+        if linked_id is None:
             return False
         model: type[Contact] | type[Opportunity] = (
             Opportunity if mapping.object_type == SyncObjectType.DEAL.value else Contact
@@ -1108,29 +1250,30 @@ class IngestionEngine:
             )
             .with_for_update()
         )
-        # Restore only what the sync itself left empty: never a company chosen
-        # in REVNEX, never an opportunity this connection did not create.
+        # Restore only what the sync itself left empty: never a link chosen in
+        # REVNEX, never an opportunity this connection did not create.
         restorable = (
             target is not None
-            and target.company_id is None
-            and mapping.synced_values.get("company_id") is None
+            and getattr(target, rule.column) is None
+            and mapping.synced_values.get(rule.column) is None
             and (
                 isinstance(target, Contact)
                 or target.integration_connection_id == self.connection.id
             )
         )
         synced = dict(mapping.synced_values)
-        synced.pop(PENDING_COMPANY)
+        synced.pop(rule.pending)
         if target is None or not restorable:
             mapping.synced_values = synced
             return False
-        target.company_id = company_id
-        mapping.synced_values = synced | {"company_id": str(company_id)}
+        setattr(target, rule.column, linked_id)
+        mapping.synced_values = synced | {rule.column: str(linked_id)}
         if isinstance(target, Opportunity):
             target.change_revision += 1
         await self.session.flush()
-        if isinstance(target, Opportunity):
+        if isinstance(target, Opportunity) and kind is SyncObjectType.COMPANY:
             # Signals belong to a company, so a new deal is only detected now.
+            # (The contact is no input of signals or priorities.)
             await detect_opportunity_signals(
                 self.session, target, before=None, change=None, actor_user_id=self.actor_user_id
             )

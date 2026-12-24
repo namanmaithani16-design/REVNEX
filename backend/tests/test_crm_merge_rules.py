@@ -1,4 +1,4 @@
-"""N7-02.1: safe merge and link rules of the CRM ingestion engine.
+"""N7-02.1 / N7-02.2: safe merge and link rules of the CRM ingestion engine.
 
 The real ``IngestionEngine`` runs against ``FakeSession``, a small in-memory
 stand-in for PostgreSQL that applies the queries' own ``column == value``
@@ -17,6 +17,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
@@ -26,7 +27,13 @@ from app.modules.companies.models import Company
 from app.modules.contacts.models import Contact
 from app.modules.integrations import ingestion
 from app.modules.integrations import sync as sync_module
-from app.modules.integrations.ingestion import PENDING_COMPANY, IngestionEngine, IngestionStats
+from app.modules.integrations.ingestion import (
+    LINK_RETRY_WINDOW,
+    PENDING_COMPANY,
+    PENDING_CONTACT,
+    IngestionEngine,
+    IngestionStats,
+)
 from app.modules.integrations.models import (
     ExternalRecordMapping,
     IntegrationConnection,
@@ -37,15 +44,19 @@ from app.modules.integrations.models import (
 )
 from app.modules.integrations.providers import hubspot, salesforce
 from app.modules.integrations.providers.base import (
+    ConnectionAccess,
     ExternalRecord,
     ProviderError,
     ProviderErrorCode,
     RecordPage,
 )
+from app.modules.integrations.providers.hubspot import HubSpotProvider
 from app.modules.intelligence.invalidation import PriorityInvalidation
 from app.modules.opportunities import service as opportunity_service
 from app.modules.opportunities.models import Opportunity
 from app.modules.opportunities.schemas import OpportunityUpdate
+from tests.fake_crm import FakeCRM
+from tests.test_integrations_unit import integration_settings
 
 T0 = datetime(2026, 12, 1, 9, tzinfo=UTC)
 PHONE = "+1 415 555 2671"
@@ -76,7 +87,21 @@ class FakeSession:
         self.statements.append(statement)
         return []
 
+    waiting: list[tuple[uuid.UUID, str]] = []  # noqa: RUF012 - what restore_links finds
+
+    async def execute(self, statement: Any) -> list[tuple[uuid.UUID, str]]:
+        self.statements.append(statement)
+        return self.waiting
+
     async def flush(self) -> None:
+        for model, key in ((Contact, "email"), (Company, "domain")):
+            held = [
+                (row.organization_id, getattr(row, key))
+                for row in self.of(model)
+                if getattr(row, key) is not None
+            ]
+            if len(held) != len(set(held)):
+                raise IntegrityError("UPDATE", {}, Exception(f"duplicate {key}"))
         companies = {(c.organization_id, c.id) for c in self.of(Company)}
         for row in self.rows:
             if row.id is None:
@@ -206,9 +231,21 @@ class Crm:
                 row.company_id = None
         self.session.rows.remove(company)
 
-    async def restore(self, kind: SyncObjectType, external_id: str) -> bool:
-        engine = self.engine()
-        return await engine._restore_company_link(self.mapping(kind, external_id).id)
+    def delete_contact(self, external_id: str) -> None:
+        """What DELETE /contacts/{id} does to deals."""
+        contact = self.row(SyncObjectType.CONTACT, external_id)
+        for row in self.session.of(Opportunity):
+            if row.contact_id == contact.id:
+                row.contact_id = None
+        self.session.rows.remove(contact)
+
+    async def restore(
+        self,
+        kind: SyncObjectType,
+        external_id: str,
+        link: SyncObjectType = SyncObjectType.COMPANY,
+    ) -> bool:
+        return await self.engine()._restore_link(link, self.mapping(kind, external_id).id)
 
 
 KINDS = pytest.mark.parametrize("kind", [SyncObjectType.CONTACT, SyncObjectType.DEAL])
@@ -412,10 +449,12 @@ class SyncRun:
             queue=None,
         )
 
-    async def run(self, *pages: RecordPage | Exception) -> None:
+    async def run(self, *pages: RecordPage | Exception) -> IngestionStats:
         self.pages = list(pages)
         database: Any = None
-        await sync_module._execute(database, self.runtime, self.crm.org, self.job.id, "owner")
+        return await sync_module._execute(
+            database, self.runtime, self.crm.org, self.job.id, "owner"
+        )
 
     def warnings(self) -> list[IntegrationEvent]:
         return self.crm.session.of(IntegrationEvent)
@@ -531,12 +570,12 @@ async def test_links_never_cross_organizations_or_connections(
     assert not await crm.restore(kind, _id(kind))
     mapping_id = crm.mapping(kind, _id(kind)).id
     for stranger in (other_org, other_connection):  # cannot touch our record either
-        assert not await stranger.engine()._restore_company_link(mapping_id)
+        assert not await stranger.engine()._restore_link(SyncObjectType.COMPANY, mapping_id)
     assert crm.row(kind, _id(kind)).company_id is None
 
 
 async def test_the_search_for_waiting_records_is_scoped(crm: Crm) -> None:
-    assert await crm.engine().restore_company_links() is None
+    assert await crm.engine().restore_links(SyncObjectType.COMPANY) is None
     compiled = crm.session.statements[0].compile(dialect=postgresql.dialect())
     sql, params = str(compiled), compiled.params.values()
     assert "organization_id = external_record_mappings_1.organization_id" in sql
@@ -877,3 +916,417 @@ async def test_unrelated_edits_do_not_need_a_currency(edit_deal: Any) -> None:
     assert (fixed.amount, fixed.currency) == (Decimal("200.00"), "USD")
     with pytest.raises(AppError, match="currency is required"):
         await edit_deal(currency=None)
+
+
+# --- N7-02.2: the contact of a deal ------------------------------------------------------
+
+CONTACT, COMPANY, DEAL = SyncObjectType.CONTACT, SyncObjectType.COMPANY, SyncObjectType.DEAL
+
+
+async def _person(crm: Crm, external_id: str, at: datetime = T0, **fields: Any) -> str:
+    return await crm.send(
+        CONTACT, external_id, at, **{"first_name": "A", "last_name": external_id, **fields}
+    )
+
+
+def _deal_contact(crm: Crm) -> uuid.UUID | None:
+    found: uuid.UUID | None = crm.row(DEAL, "d1").contact_id
+    return found
+
+
+async def test_a_deal_moved_to_an_unknown_contact_is_unlinked_then_restored(crm: Crm) -> None:
+    await _person(crm, "p1")
+    await crm.deal(contact_external_id="p1")
+    assert _deal_contact(crm) == crm.row(CONTACT, "p1").id
+    assert await crm.deal(T0 + timedelta(hours=1), contact_external_id="p2") == "updated"
+    assert _deal_contact(crm) is None  # the old contact would be wrong
+    assert crm.mapping(DEAL, "d1").synced_values[PENDING_CONTACT] == "p2"
+    assert crm.stats.reasons["association_pending:contact"] == 1 and crm.stats.conflicts == 0
+    (missing,) = crm.last.missing_links
+    assert (missing.kind, missing.external_id) == (CONTACT, "d1")
+
+    assert not await crm.restore(DEAL, "d1", CONTACT)  # not imported yet: keeps waiting
+    await _person(crm, "p2")
+    revision = crm.row(DEAL, "d1").change_revision
+    assert await crm.restore(DEAL, "d1", CONTACT)
+    assert _deal_contact(crm) == crm.row(CONTACT, "p2").id
+    assert crm.row(DEAL, "d1").change_revision == revision + 1
+    assert PENDING_CONTACT not in crm.mapping(DEAL, "d1").synced_values
+    assert not await crm.restore(DEAL, "d1", CONTACT)  # idempotent
+    # The CRM still manages the restored link.
+    assert await crm.deal(T0 + timedelta(hours=2), contact_external_id=None) == "updated"
+    assert _deal_contact(crm) is None
+
+
+async def test_company_and_contact_of_a_deal_wait_independently(crm: Crm) -> None:
+    await crm.deal(company_external_id="A", contact_external_id="p1")
+    await _person(crm, "p1")
+    assert await crm.restore(DEAL, "d1", CONTACT)
+    assert crm.mapping(DEAL, "d1").synced_values[PENDING_COMPANY] == "A"
+    await crm.company("A")
+    assert await crm.restore(DEAL, "d1", COMPANY)
+    deal = crm.row(DEAL, "d1")
+    assert deal.company_id is not None and deal.contact_id is not None
+
+
+@pytest.mark.parametrize("incoming", ["p1", "unknown", None])
+async def test_a_contact_chosen_in_revnex_is_never_replaced(crm: Crm, incoming: str | None) -> None:
+    for person in ("p1", "p2"):
+        await _person(crm, person)
+    await crm.deal(contact_external_id="p1")
+    chosen = crm.row(CONTACT, "p2").id
+    crm.row(DEAL, "d1").contact_id = chosen
+    await crm.deal(T0 + timedelta(hours=1), contact_external_id=incoming)
+    assert _deal_contact(crm) == chosen and crm.stats.conflicts == 1
+    assert not await crm.restore(DEAL, "d1", CONTACT)
+
+
+async def test_a_contact_chosen_while_waiting_wins(crm: Crm) -> None:
+    await crm.deal(contact_external_id="p1")
+    await _person(crm, "p2")
+    crm.row(DEAL, "d1").contact_id = chosen = crm.row(CONTACT, "p2").id
+    await _person(crm, "p1")
+    assert not await crm.restore(DEAL, "d1", CONTACT)
+    assert _deal_contact(crm) == chosen
+
+
+async def test_a_contact_deleted_in_revnex_is_reported_and_replaced(crm: Crm) -> None:
+    for person in ("p1", "p2"):
+        await _person(crm, person)
+    await crm.deal(contact_external_id="p1")
+    crm.delete_contact("p1")
+    await crm.deal(T0 + timedelta(hours=1), contact_external_id="p1")
+    assert _deal_contact(crm) is None and crm.last.missing_links[0].deleted_in_revnex
+    await crm.deal(T0 + timedelta(hours=2), contact_external_id="p2")
+    assert _deal_contact(crm) == crm.row(CONTACT, "p2").id
+
+
+async def test_a_company_removed_in_the_crm_is_cleared_unless_chosen_by_a_user(crm: Crm) -> None:
+    for company in ("A", "B"):
+        await crm.company(company)
+    await crm.deal(company_external_id="A")
+    await crm.deal(T0 + timedelta(hours=1), company_external_id=None)
+    assert crm.row(DEAL, "d1").company_id is None
+    crm.row(DEAL, "d1").company_id = chosen = crm.row(COMPANY, "B").id
+    await crm.deal(T0 + timedelta(hours=2), company_external_id=None)
+    assert crm.row(DEAL, "d1").company_id == chosen
+
+
+@pytest.mark.parametrize("later", [None, "other"])
+@pytest.mark.parametrize("before", ["not_sent", "waiting", "other"])
+async def test_a_users_link_stays_theirs_after_the_crm_agrees(
+    crm: Crm, before: str, later: str | None
+) -> None:
+    for external_id in ("A", "other"):
+        if before != "waiting" or external_id != "A":
+            await crm.company(external_id)
+            await _person(crm, external_id)
+
+    def links(external_id: str | None) -> dict[str, Any]:
+        return {"company_external_id": external_id, "contact_external_id": external_id}
+
+    sent = {"not_sent": {}, "waiting": links("A"), "other": links("other")}[before]
+    await crm.deal(**sent)
+    if before == "waiting":
+        await crm.company("A")
+        await _person(crm, "A")
+    deal = crm.row(DEAL, "d1")
+    chosen = (crm.row(COMPANY, "A").id, crm.row(CONTACT, "A").id)
+    deal.company_id, deal.contact_id = chosen
+    await crm.deal(T0 + timedelta(hours=1), **links("A"))  # the CRM agrees ...
+    assert crm.stats.conflicts == 0
+    await crm.deal(T0 + timedelta(hours=2), **links(later))  # ... and changes its mind
+    assert (deal.company_id, deal.contact_id) == chosen
+
+
+@pytest.mark.parametrize("later", ["C", "unknown", "B", None])
+async def test_the_crm_is_followed_again_after_the_users_company_was_deleted(
+    crm: Crm, later: str | None
+) -> None:
+    for company in "ABC":
+        await crm.company(company)
+    await crm.deal(company_external_id="A")
+    crm.row(DEAL, "d1").company_id = crm.row(COMPANY, "B").id
+    await crm.deal(T0 + timedelta(hours=1), company_external_id="B")
+    crm.delete_company("B")
+    await crm.deal(T0 + timedelta(hours=2), company_external_id=later)
+    expected = crm.row(COMPANY, "C").id if later == "C" else None
+    assert crm.row(DEAL, "d1").company_id == expected and crm.stats.conflicts == 0
+    # An empty link is explained, not silent.
+    assert len(crm.last.missing_links) == (later in ("unknown", "B"))
+    # ... and stays managed by the CRM.
+    await crm.deal(T0 + timedelta(hours=3), company_external_id="A")
+    assert crm.row(DEAL, "d1").company_id == crm.row(COMPANY, "A").id
+
+
+async def test_the_crm_is_followed_again_after_the_users_contact_was_deleted(crm: Crm) -> None:
+    for person in ("p1", "p2", "p3"):
+        await _person(crm, person)
+    await crm.deal(contact_external_id="p1")
+    crm.row(DEAL, "d1").contact_id = crm.row(CONTACT, "p2").id
+    await crm.deal(T0 + timedelta(hours=1), contact_external_id="p1")
+    crm.delete_contact("p2")
+    await crm.deal(T0 + timedelta(hours=2), contact_external_id="p3")
+    assert _deal_contact(crm) == crm.row(CONTACT, "p3").id
+
+
+async def test_a_link_removed_by_a_user_stays_empty(crm: Crm) -> None:
+    for company in "ABC":
+        await crm.company(company)
+    await crm.deal(company_external_id="A")
+    crm.row(DEAL, "d1").company_id = crm.row(COMPANY, "B").id
+    await crm.deal(T0 + timedelta(hours=1), company_external_id="A")
+    crm.row(DEAL, "d1").company_id = None  # removed by the user, B still exists
+    await crm.deal(T0 + timedelta(hours=2), company_external_id="C")
+    crm.delete_company("B")  # later, and unrelated to the empty link
+    await crm.deal(T0 + timedelta(hours=3), company_external_id="C")
+    assert crm.row(DEAL, "d1").company_id is None
+
+
+async def test_returning_to_the_crms_company_follows_the_crm_again(crm: Crm) -> None:
+    """The documented limit: this looks exactly like the CRM's own link."""
+    for company in "AB":
+        await crm.company(company)
+    await crm.deal(company_external_id="A")
+    deal = crm.row(DEAL, "d1")
+    original, deal.company_id = deal.company_id, crm.row(COMPANY, "B").id
+    await crm.deal(T0 + timedelta(hours=1), company_external_id="A")
+    deal.company_id = original
+    await crm.deal(T0 + timedelta(hours=2), company_external_id=None)
+    assert deal.company_id is None
+
+
+async def test_a_contacts_company_stays_the_users_after_the_crm_agrees(crm: Crm) -> None:
+    await crm.contact(None)
+    await crm.company("A")
+    crm.row(CONTACT, "p1").company_id = chosen = crm.row(COMPANY, "A").id
+    await crm.contact("A", T0 + timedelta(hours=1))
+    await crm.contact(None, T0 + timedelta(hours=2))
+    assert crm.row(CONTACT, "p1").company_id == chosen
+
+
+async def test_contact_warnings_say_what_to_do(sync_run: SyncRun) -> None:
+    sync_run.job.object_type = "deal"
+    sync_run.crm.connection.provider_metadata = {sync_module.STAGED_DEALS_REBUILT: "done"}
+    fields = {"name": "Deal", "is_won": "false", "is_lost": "false"}
+    fields |= {"company_external_id": "A", "contact_external_id": "p1"}
+    await sync_run.run(RecordPage([ExternalRecord(DEAL, "d1", T0, fields)], None))
+    events = {event.event_type: event for event in sync_run.warnings()}
+    assert set(events) == {"sync.company_links_missing", "sync.contact_links_missing"}
+    contact = events["sync.contact_links_missing"]
+    assert "Sync contacts" in contact.message and contact.event_metadata["external_ids"] == ["d1"]
+
+
+# --- links that could not be read ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("retry", "age", "held"),
+    [
+        (True, timedelta(hours=1), True),
+        (True, LINK_RETRY_WINDOW + timedelta(hours=1), False),  # never held forever
+        (False, timedelta(hours=1), False),
+    ],
+)
+async def test_unknown_links_are_kept_and_reported(
+    crm: Crm, retry: bool, age: timedelta, held: bool
+) -> None:
+    await crm.company("A")
+    await crm.deal(company_external_id="A")
+    at = datetime.now(UTC) - age
+    record = ExternalRecord(
+        DEAL, "d1", at, {"name": "New"}, unknown_links=("company",), retry_links=retry
+    )
+    engine = crm.engine()
+    assert (await engine.ingest(record)).value == "updated"  # the rest is applied
+    assert crm.row(DEAL, "d1").company_id == crm.row(COMPANY, "A").id
+    assert crm.stats.reasons["association_unknown:company"] == 1
+    assert crm.stats.retry_from == (at if held else None)
+
+
+@pytest.mark.parametrize("attempt_dies", [False, True])
+async def test_failed_links_are_read_again_by_the_next_sync(
+    crm: Crm, sync_run: SyncRun, monkeypatch: pytest.MonkeyPatch, attempt_dies: bool
+) -> None:
+    """The real HubSpot connector, sync loop and engine: only HTTP and SQL are faked."""
+    now = datetime.now(UTC)
+    changed, newer = now - timedelta(hours=2), now - timedelta(hours=1)
+    hub = FakeCRM().hubspot
+    hub.access_tokens.add("tok")
+    for company in ("old", "new"):
+        await crm.company(company)
+    await crm.send(DEAL, "1", T0, name="D1", company_external_id="old")
+    hub.put("deals", "1", changed, dealname="D1", _company="new")
+    hub.put("deals", "2", newer, dealname="D2", _company="new")
+    job, since_seen = sync_run.job, []
+    crm.connection.provider_metadata = {sync_module.STAGED_DEALS_REBUILT: "done"}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(hub.handler)) as client:
+        provider = HubSpotProvider(client, integration_settings())
+
+        async def fetch(*args: Any) -> tuple[RecordPage, None]:
+            since, token = args[-2:]
+            since_seen.append(since)
+            if token and attempt_dies and len(since_seen) == 2:
+                raise ProviderError(ProviderErrorCode.UNAVAILABLE, "down")
+            page = await provider.fetch_page(
+                ConnectionAccess("tok", {}), DEAL, since=since, page_token=token, page_size=1
+            )
+            return page, None
+
+        monkeypatch.setattr(sync_module, "_fetch", fetch)
+
+        async def sync() -> IngestionStats:
+            job.object_type, job.sync_type = "deal", "incremental"
+            job.started_at = datetime.now(UTC)
+            return await sync_module._execute(
+                None,  # type: ignore[arg-type]
+                sync_run.runtime,
+                crm.org,
+                job.id,
+                "owner",
+            )
+
+        hub.association_errors = {"1": 99}
+        if attempt_dies:  # page 1 is stored, then the attempt fails: no cursor at all
+            with pytest.raises(sync_module._JobFailureError):
+                await sync()
+            assert crm.session.of(SyncCursor) == []
+        stats = await sync()
+        assert stats.reasons["association_unknown:company"] == 1
+        assert crm.row(DEAL, "1").company_id == crm.row(COMPANY, "old").id  # kept
+        assert crm.row(DEAL, "2").company_id == crm.row(COMPANY, "new").id
+        (cursor,) = crm.session.of(SyncCursor)
+        assert cursor.cursor_value == changed.isoformat()  # held for deal 1
+
+        hub.association_errors = {}  # HubSpot has recovered; the deal did not change
+        calls = len(since_seen)
+        stats = await sync()
+        assert since_seen[calls] == changed  # read from the saved cursor
+        assert crm.row(DEAL, "1").company_id == crm.row(COMPANY, "new").id
+        assert stats.retry_from is None
+        assert datetime.fromisoformat(cursor.cursor_value) == newer  # moves on again
+
+
+# --- an email / domain another record holds ------------------------------------------------
+
+
+async def _batch(crm: Crm, *records: ExternalRecord) -> list[str]:
+    engine = crm.engine()
+    outcomes = [(await engine.ingest(record)).value for record in records]
+    await engine.settle_taken_values()
+    return outcomes
+
+
+def _emailed(person: str, email: str, hours: int, **fields: Any) -> ExternalRecord:
+    fields = {"first_name": "A", "last_name": person, "email": email, **fields}
+    return ExternalRecord(CONTACT, person, T0 + timedelta(hours=hours), fields)
+
+
+async def test_a_duplicate_email_is_reported_and_does_not_hold_the_cursor(crm: Crm) -> None:
+    await _batch(crm, _emailed("p1", "one@x.com", 0), _emailed("p2", "two@x.com", 0))
+    change = _emailed("p1", "two@x.com", 1, job_title="CTO")
+    assert await _batch(crm, change) == ["updated"]
+    person = crm.row(CONTACT, "p1")
+    assert (person.email, person.job_title) == ("one@x.com", "CTO")  # the rest is applied
+    assert crm.stats.reasons["duplicate_value:email"] == 1
+    assert crm.stats.retry_from is None and not crm.stats.retry_without_timestamp
+    assert crm.stats.failed == 0 and crm.stats.conflicts == 0
+    # Once the other contact gives it up, the next read applies it.
+    crm.row(CONTACT, "p2").email = None
+    assert await _batch(crm, change) == ["updated"]
+    assert crm.row(CONTACT, "p1").email == "two@x.com"
+
+
+async def test_a_duplicate_domain_is_reported_and_does_not_hold_the_cursor(crm: Crm) -> None:
+    await crm.company("A", domain="a.com")
+    await crm.company("B", domain="b.com")
+    fields = {"name": "Renamed", "domain": "b.com"}
+    record = ExternalRecord(COMPANY, "A", T0 + timedelta(hours=1), fields)
+    assert await _batch(crm, record) == ["updated"]
+    company = crm.row(COMPANY, "A")
+    assert (company.name, company.domain) == ("Renamed", "a.com")
+    assert crm.stats.reasons["duplicate_value:domain"] == 1 and crm.stats.retry_from is None
+
+
+async def test_an_email_given_up_later_in_the_same_page_is_applied(crm: Crm) -> None:
+    await _batch(crm, _emailed("p1", "one@x.com", 0), _emailed("p2", "two@x.com", 0))
+    await _batch(crm, _emailed("p1", "two@x.com", 1), _emailed("p2", "new@x.com", 1))
+    assert crm.row(CONTACT, "p1").email == "two@x.com"
+    assert crm.mapping(CONTACT, "p1").synced_values["email"] == "two@x.com"
+    assert crm.stats.reasons["duplicate_value:email"] == 0
+    assert (crm.stats.updated, crm.stats.unchanged) == (2, 0)
+
+
+async def test_swapped_emails_are_both_reported(crm: Crm) -> None:
+    await _batch(crm, _emailed("p1", "one@x.com", 0), _emailed("p2", "two@x.com", 0))
+    await _batch(crm, _emailed("p1", "two@x.com", 1), _emailed("p2", "one@x.com", 1))
+    assert crm.stats.reasons["duplicate_value:email"] == 2 and crm.stats.failed == 0
+
+
+async def test_an_email_edited_by_a_user_stays_a_conflict(crm: Crm) -> None:
+    await _batch(crm, _emailed("p1", "one@x.com", 0), _emailed("p2", "two@x.com", 0))
+    crm.row(CONTACT, "p1").email = "mine@x.com"
+    await _batch(crm, _emailed("p1", "two@x.com", 1))
+    assert crm.row(CONTACT, "p1").email == "mine@x.com" and crm.stats.conflicts == 1
+    assert crm.stats.reasons["duplicate_value:email"] == 0
+
+
+async def test_an_email_of_another_organization_is_no_duplicate(crm: Crm) -> None:
+    other = Crm(crm.session)
+    await _batch(other, _emailed("x1", "two@x.com", 0))
+    await _batch(crm, _emailed("p1", "one@x.com", 0))
+    await _batch(crm, _emailed("p1", "two@x.com", 1))
+    assert crm.row(CONTACT, "p1").email == "two@x.com"
+
+
+# --- restoring survives failures -------------------------------------------------------------
+
+
+async def test_one_failed_restore_does_not_stop_the_others(
+    crm: Crm, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for deal in ("d1", "d2"):
+        fields = {"name": deal, "company_external_id": "A"}
+        await crm.send(DEAL, deal, **fields)
+    await crm.company("A")
+    crm.session.waiting = [(crm.mapping(DEAL, d).id, d) for d in ("d1", "d2")]
+    failing = {"d1"}
+
+    async def detect(_session: Any, opportunity: Opportunity, **_: Any) -> list[Any]:
+        if opportunity.name in failing:
+            raise RuntimeError("unexpected")
+        return []
+
+    monkeypatch.setattr(ingestion, "detect_opportunity_signals", detect)
+    assert await crm.engine().restore_links(COMPANY) is None
+    assert crm.row(DEAL, "d2").company_id is not None
+    assert crm.row(DEAL, "d1").company_id is None  # rolled back, and still waiting:
+    assert crm.mapping(DEAL, "d1").synced_values[PENDING_COMPANY] == "A"
+    assert crm.stats.samples["link_restore_failed:company"] == ["d1"]
+    assert crm.stats.links_restored["company"] == 1
+    failing.clear()
+    await crm.engine().restore_links(COMPANY)
+    assert crm.row(DEAL, "d1").company_id is not None
+
+
+async def test_a_failed_restore_batch_does_not_block_the_cursor(
+    sync_run: SyncRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken(*_: Any) -> None:
+        raise RuntimeError("statement timeout")
+
+    monkeypatch.setattr(IngestionEngine, "restore_links", broken)
+    stats = await sync_run.run(_page(("p1", "B")))
+    (cursor,) = sync_run.crm.session.of(SyncCursor)
+    assert cursor.cursor_value is not None
+    assert stats.reasons["link_restore_failed:contact"] == 1  # shown in the job summary
+
+
+async def test_the_sync_loop_reports_duplicates_and_moves_the_cursor(sync_run: SyncRun) -> None:
+    people = [_emailed("p1", "one@x.com", 0), _emailed("p2", "two@x.com", 0)]
+    await sync_run.run(RecordPage(people, None))
+    stats = await sync_run.run(RecordPage([_emailed("p1", "two@x.com", 1)], None))
+    assert stats.reasons["duplicate_value:email"] == 1
+    (cursor,) = sync_run.crm.session.of(SyncCursor)
+    assert cursor.cursor_value is not None and stats.retry_from is None

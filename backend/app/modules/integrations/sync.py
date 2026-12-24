@@ -403,6 +403,7 @@ async def _execute(
                         newest_seen is None or record.updated_at > newest_seen
                     ):
                         newest_seen = record.updated_at
+                await engine.settle_taken_values()
                 _warn_missing_links(session, connection_row, job, engine.missing_links)
                 # Stored priorities (Sprint 4E-3b.3): once per page, last.
                 await engine.invalidate_priorities()
@@ -428,8 +429,8 @@ async def _execute(
     except (DecryptionError, EncryptionNotConfiguredError) as exc:
         raise _JobFailureError("credentials_unreadable", str(exc), retryable=False) from None
 
-    if object_type is SyncObjectType.COMPANY:
-        await _restore_company_links(database, organization_id, connection_id, stats, actor)
+    if object_type in (SyncObjectType.COMPANY, SyncObjectType.CONTACT):
+        await _restore_links(database, organization_id, connection_id, object_type, stats, actor)
 
     # Success: advance the cursor (only now, after every page was stored).
     async with await _tenant_session(database, organization_id) as session:
@@ -482,40 +483,44 @@ async def _execute(
     return stats
 
 
+_LINK_NOUNS = {
+    SyncObjectType.COMPANY: ("company", "companies"),
+    SyncObjectType.CONTACT: ("contact", "contacts"),
+}
+
+
 def _warn_missing_links(
     session: AsyncSession,
     connection: IntegrationConnection,
     job: SyncJob,
     missing: list[MissingLink],
 ) -> None:
-    """Warn about records stored without their CRM company.
+    """Warn about records stored without their CRM company or contact.
 
     Written in the SAME transaction as those records: both are saved or
     neither is. A job that fails later cannot lose the warning, and its retry
     does not repeat it (the records are then already waiting)."""
-    for deleted, problem, advice in (
-        (
-            False,
-            "a company that is not in REVNEX",
-            "Sync companies: the link is restored once that company is imported. If the company "
-            "sync skips it (no name) or reports duplicate_in_source, correct it in the CRM or "
-            "choose a company in REVNEX.",
-        ),
-        (
-            True,
-            "a company that was deleted in REVNEX",
-            "It is not imported again: choose another company in REVNEX or in the CRM.",
-        ),
-    ):
-        ids = [link.external_id for link in missing if link.deleted_in_revnex is deleted]
-        if not ids:
-            continue
+    groups: dict[tuple[SyncObjectType, bool], list[str]] = {}
+    for link in missing:
+        groups.setdefault((link.kind, link.deleted_in_revnex), []).append(link.external_id)
+    for (kind, deleted), ids in sorted(groups.items()):
+        noun, plural = _LINK_NOUNS[kind]
+        if deleted:
+            problem = f"a {noun} that was deleted in REVNEX"
+            advice = f"It is not imported again: choose another {noun} in REVNEX or in the CRM."
+        else:
+            problem = f"a {noun} that is not in REVNEX"
+            advice = (
+                f"Sync {plural}: the link is restored once that {noun} is imported. If the "
+                f"{noun} sync skips it (no name) or reports duplicate_in_source, correct it in "
+                f"the CRM or choose a {noun} in REVNEX."
+            )
         record_integration_event(
             session,
             connection,
-            "sync.company_links_missing",
+            f"sync.{noun}_links_missing",
             f"{len(ids)} {job.object_type} record(s) belong to {problem}, so they have no "
-            f"company. {advice} CRM record ids: {', '.join(ids[:5])}",
+            f"{noun}. {advice} CRM record ids: {', '.join(ids[:5])}",
             level="warning",
             metadata={
                 "job_id": str(job.id),
@@ -527,26 +532,40 @@ def _warn_missing_links(
         )
 
 
-async def _restore_company_links(
+async def _restore_links(
     database: Database,
     organization_id: uuid.UUID,
     connection_id: uuid.UUID,
+    kind: SyncObjectType,
     stats: IngestionStats,
     actor_user_id: uuid.UUID | None,
 ) -> None:
-    """Companies were synced: link the contacts and deals that waited for one
-    of them (Sprint N7-02.1). Their own cursors have already moved past them,
-    so no later contact / deal sync would. One transaction per batch."""
+    """Companies (or contacts) were synced: link the records that waited for one
+    of them (Sprints N7-02.1 / N7-02.2). Their own cursors have already moved
+    past them, so no later sync of their own would. One transaction per batch.
+
+    Never fails the job: the records synced are stored, and whatever was not
+    restored still waits and is tried again after the next sync."""
     after: uuid.UUID | None = None
     while True:
-        async with await _tenant_session(database, organization_id) as session:
-            connection = await get_connection(session, organization_id, connection_id)
-            if connection is None:
-                return
-            engine = IngestionEngine(session, connection, stats, actor_user_id=actor_user_id)
-            after = await engine.restore_company_links(after)
-            await engine.invalidate_priorities()  # last step before the commit
-            await session.commit()
+        restored_before = stats.links_restored[kind.value]
+        try:
+            async with await _tenant_session(database, organization_id) as session:
+                connection = await get_connection(session, organization_id, connection_id)
+                if connection is None:
+                    return
+                engine = IngestionEngine(session, connection, stats, actor_user_id=actor_user_id)
+                after = await engine.restore_links(kind, after)
+                await engine.invalidate_priorities()  # last step before the commit
+                await session.commit()
+        except Exception as exc:  # noqa: BLE001 - reported below, never fatal
+            stats.links_restored[kind.value] = restored_before  # rolled back
+            stats.note(f"link_restore_failed:{kind.value}", "whole batch")
+            logger.warning(
+                "Restoring CRM links failed",
+                extra={"link": kind.value, "error_type": type(exc).__name__},
+            )
+            return
         if after is None:
             return
 

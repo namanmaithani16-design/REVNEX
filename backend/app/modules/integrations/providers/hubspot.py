@@ -20,6 +20,11 @@ Endpoints used (HubSpot developer docs, checked 2026-11):
                ``after`` is sent as an integer. HubSpot's current search guide
                documents the date-versioned path /crm/objects/2026-09/{type}/search;
                its versioning guide states the v3 paths remain supported.
+* Deal links:  POST /crm/associations/2026-09/deals/{companies|contacts}/batch/read
+               for every page of deals, full and incremental (max 1,000 ids per
+               call; search results carry no associations, and the list endpoint
+               does not name the primary company). How a PARTIAL answer looks is
+               not described in HubSpot's guide: see ``_parse_links``.
 * Rate limits: 110 requests / 10 s per account for public apps; search is
                5 requests / s. A 429 is retried after a short wait or the job is
                rescheduled (``ProviderErrorCode.RATE_LIMITED``).
@@ -29,6 +34,7 @@ used; the authorization code is protected by the client secret and the
 one-time, user-bound ``state``.
 """
 
+import dataclasses
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -55,6 +61,8 @@ from app.modules.integrations.providers.base import (
     retry_after_seconds,
 )
 
+ASSOCIATIONS_PATH = "/crm/associations/2026-09"
+DEAL_TO_PRIMARY_COMPANY = 5  # association type id (HubSpot's associations guide)
 TOKEN_PATH = "/oauth/2026-09/token"  # noqa: S105 - a URL path, not a secret
 INTROSPECT_PATH = "/oauth/2026-09/token/introspect"
 REVOKE_PATH = "/oauth/2026-09/token/revoke"
@@ -234,26 +242,99 @@ def _normalize(object_type: SyncObjectType, props: Mapping[str, Any]) -> dict[st
     raise ProviderError(ProviderErrorCode.UNSUPPORTED, f"HubSpot does not sync {object_type}")
 
 
-def _with_associations(
-    object_type: SyncObjectType, fields: dict[str, Any], item: Mapping[str, Any]
-) -> dict[str, Any]:
-    """Add the first associated company and contact of a deal, when HubSpot
-    returned them (list endpoint only; search results carry no associations).
-    Absent = unknown: the ingestion engine then keeps the link it already has,
-    so an association removed in HubSpot is not propagated (documented)."""
-    if object_type is not SyncObjectType.DEAL:
-        return fields
-    associations = item.get("associations")
-    if isinstance(associations, dict):
-        for kind, field_name in (
-            ("companies", "company_external_id"),
-            ("contacts", "contact_external_id"),
+def _is_primary(association: Mapping[str, Any]) -> bool:
+    types = association.get("associationTypes")
+    return isinstance(types, list) and any(
+        isinstance(kind, dict)
+        and kind.get("category") == "HUBSPOT_DEFINED"
+        and (kind.get("typeId") == DEAL_TO_PRIMARY_COMPANY or kind.get("label") == "Primary")
+        for kind in types
+    )
+
+
+def _pick_link(associations: list[Any]) -> str | None:
+    """The primary record, else the lowest id: the order of HubSpot's answer is
+    not documented, and a link must not change from one sync to the next."""
+    named = [
+        (not _is_primary(item), len(record_id), record_id)
+        for item in associations
+        if isinstance(item, dict) and (record_id := clean_str(item.get("toObjectId")))
+    ]
+    return min(named)[2] if named else None
+
+
+def _error_ids(error: Mapping[str, Any]) -> set[str]:
+    """The deals an error of a partial answer is about."""
+    context = error.get("context")
+    ids: set[str] = set()
+    if isinstance(context, dict):
+        for key in ("fromObjectId", "fromObjectIds", "id", "ids"):
+            value = context.get(key)
+            ids.update(str(v) for v in (value if isinstance(value, list) else [value]) if v)
+    return ids
+
+
+def _parse_links(
+    data: Mapping[str, Any], requested: set[str]
+) -> tuple[dict[str, str | None], set[str]]:
+    """``(links, failed)`` of one batch answer.
+
+    ``links``: deal id -> linked record id, or None when HubSpot CONFIRMS there
+    is none: its "no associations found" error for that deal, or an empty list
+    in a complete answer without anything unexplained. ``failed``: deals this
+    answer should have covered but does not (an error, or an incomplete or
+    malformed answer). A deal in neither was not mentioned at all: also
+    unknown, never "no company"."""
+    results = data.get("results")
+    if not isinstance(results, list):
+        raise ProviderError(
+            ProviderErrorCode.INVALID_RESPONSE, "HubSpot returned no association results"
+        )
+    status = data.get("status")
+    if status not in (None, "COMPLETE"):  # e.g. CANCELED: it may lack anything
+        return {}, set(requested)
+    links: dict[str, str] = {}
+    empty: set[str] = set()
+    failed: set[str] = set()
+    for result in results:
+        source = result.get("from") if isinstance(result, dict) else None
+        deal_id = clean_str(source.get("id")) if isinstance(source, dict) else None
+        if deal_id is None or deal_id not in requested:
+            continue
+        associations = result.get("to")
+        picked = _pick_link(associations) if isinstance(associations, list) else None
+        if picked is not None:
+            links[deal_id] = picked
+        elif associations == [] and not result.get("paging"):
+            empty.add(deal_id)
+        else:
+            failed.add(deal_id)  # unreadable, or more pages follow an empty one
+
+    errors = data.get("errors")
+    entries = errors if isinstance(errors, list) else []
+    said_none: set[str] = set()
+    # Anything that may concern a deal without telling which one.
+    unexplained = (
+        status is None
+        or (errors is not None and not isinstance(errors, list))
+        or data.get("numErrors", len(entries)) != len(entries)
+    )
+    for error in entries:
+        ids = _error_ids(error) & requested if isinstance(error, dict) else set()
+        if isinstance(error, dict) and str(error.get("subCategory") or "").endswith(
+            "NO_ASSOCIATIONS_FOUND"
         ):
-            linked = associations.get(kind)
-            results = linked.get("results") if isinstance(linked, dict) else None
-            if isinstance(results, list) and results and isinstance(results[0], dict):
-                fields[field_name] = clean_str(results[0].get("id"))
-    return fields
+            said_none |= ids
+        elif ids:
+            failed |= ids
+        else:
+            unexplained = True
+    if unexplained:
+        # An empty list proves nothing now, and a missing deal may be the failed one.
+        failed |= requested - links.keys() - said_none
+    none = (empty | said_none) - failed - links.keys()
+    found = {deal_id: link for deal_id, link in links.items() if deal_id not in failed}
+    return found | dict.fromkeys(none), failed
 
 
 class HubSpotProvider(IntegrationProvider):
@@ -426,9 +507,6 @@ class HubSpotProvider(IntegrationProvider):
                 "properties": ",".join(properties),
                 "archived": "false",
             }
-            if object_type is SyncObjectType.DEAL:
-                # A deal's company / contact are *associations*, not properties.
-                params["associations"] = "companies,contacts"
             if page_token:
                 params["after"] = page_token
             response = await self._send(
@@ -439,8 +517,9 @@ class HubSpotProvider(IntegrationProvider):
                 params=params,
             )
             data = self._json(response, "HubSpot")
+            records = self._records(object_type, data, modified_property)
             return RecordPage(
-                records=self._records(object_type, data, modified_property),
+                records=await self._with_links(object_type, records, headers),
                 next_page_token=self._next_after(data),
             )
 
@@ -478,13 +557,67 @@ class HubSpotProvider(IntegrationProvider):
             json=body,
         )
         data = self._json(response, "HubSpot")
-        records = self._records(object_type, data, modified_property)
+        records = await self._with_links(
+            object_type, self._records(object_type, data, modified_property), headers
+        )
         after = self._next_after(data)
         if after is not None and (not after.isdigit() or int(after) + limit > SEARCH_RESULT_CAP):
             # Search cannot page past 10,000 results: continue from the newest
             # timestamp instead (records are sorted ascending by it).
             return RecordPage(records=records, next_page_token=None, restart_from_cursor=True)
         return RecordPage(records=records, next_page_token=after)
+
+    async def _with_links(
+        self, object_type: SyncObjectType, records: list[ExternalRecord], headers: dict[str, str]
+    ) -> list[ExternalRecord]:
+        """Add the company and contact of each deal (associations, not properties).
+
+        If a whole request fails, the page fails: nothing of it is stored and
+        the job retries it. A deal without a usable answer keeps its link."""
+        if object_type is not SyncObjectType.DEAL or not records:
+            return records
+        ids = {record.external_id for record in records}
+        companies, companies_failed = await self._read_links("companies", ids, headers)
+        contacts, contacts_failed = await self._read_links("contacts", ids, headers)
+        linked: list[ExternalRecord] = []
+        for record in records:
+            deal_id, fields, unknown = record.external_id, dict(record.fields), []
+            for name, links in (("company", companies), ("contact", contacts)):
+                if deal_id in links:
+                    fields[f"{name}_external_id"] = links[deal_id]
+                else:
+                    unknown.append(name)
+            linked.append(
+                dataclasses.replace(
+                    record,
+                    fields=fields,
+                    unknown_links=tuple(unknown),
+                    retry_links=deal_id in companies_failed | contacts_failed,
+                )
+            )
+        return linked
+
+    async def _read_links(
+        self, to_object: str, deal_ids: set[str], headers: dict[str, str]
+    ) -> tuple[dict[str, str | None], set[str]]:
+        """Deals without an answer are asked for once more."""
+        links: dict[str, str | None] = {}
+        failed: set[str] = set()
+        for _attempt in range(2):
+            missing = deal_ids - links.keys()
+            if not missing:
+                break
+            response = await self._send(
+                "POST",
+                f"{self.api_base}{ASSOCIATIONS_PATH}/deals/{to_object}/batch/read",
+                error_mapper=_error,
+                headers=headers,
+                json={"inputs": [{"id": deal_id} for deal_id in sorted(missing)]},
+            )
+            found, errors = _parse_links(self._json(response, "HubSpot"), missing)
+            links |= found
+            failed |= errors  # still failed if the second answer does not mention it
+        return links, failed - links.keys()
 
     @staticmethod
     def _next_after(data: Mapping[str, Any]) -> str | None:
@@ -518,7 +651,7 @@ class HubSpotProvider(IntegrationProvider):
                     updated_at=parse_timestamp(
                         props.get(modified_property) or item.get("updatedAt")
                     ),
-                    fields=_with_associations(object_type, _normalize(object_type, props), item),
+                    fields=_normalize(object_type, props),
                 )
             )
         return records
