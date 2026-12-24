@@ -17,6 +17,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from typing import Any
@@ -100,12 +101,12 @@ class AccountInfo:
 class ExternalRecord:
     """One provider record in REVNEX field names.
 
-    Deals / opportunities (``SyncObjectType.DEAL``) use **presence semantics**
-    (Sprint 4A-2): a key that is ABSENT means "the provider did not say" (the
+    Every object type uses **presence semantics** (deals since Sprint 4A-2, the
+    others since N7-02.1): a key that is ABSENT means "the provider did not say" (the
     property does not exist in that CRM account, or this endpoint does not
     return it) and REVNEX leaves that field alone; a key that is present with
-    ``None`` means "the CRM value is empty" (cleared). Values are passed raw
-    (strings, Decimals, booleans) and parsed by the ingestion engine. Keys:
+    ``None`` means "the CRM value is empty" (cleared). Deal values are passed
+    raw (strings, Decimals, booleans) and parsed by the ingestion engine. Keys:
     ``name, amount, currency, stage, pipeline, close_date, probability,
     is_won, is_lost, is_closed, company_external_id, contact_external_id,
     created_at`` (the CRM's own creation time; Sprint 4D-3).
@@ -301,3 +302,15 @@ def clean_str(value: Any) -> str | None:
         return None
     text_value = str(value).strip()
     return text_value or None
+
+
+def int_or_raw(value: Any) -> int | str | None:
+    """A whole number; None when empty; unusable text unchanged, so that
+    validation drops and reports it instead of treating it as cleared."""
+    text_value = clean_str(value)
+    if text_value is None:
+        return None
+    try:
+        return int(Decimal(text_value))
+    except (InvalidOperation, ValueError, OverflowError):
+        return text_value

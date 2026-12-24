@@ -32,7 +32,13 @@ from app.modules.integrations.models import (
     SyncCursor,
     SyncJob,
 )
-from app.modules.integrations.providers.base import ExternalRecord
+from app.modules.integrations.providers.base import (
+    ExternalRecord,
+    ProviderError,
+    ProviderErrorCode,
+    RecordPage,
+)
+from app.modules.integrations.providers.hubspot import HubSpotProvider
 from app.modules.integrations.sync import JobResult, run_sync_job
 from app.modules.integrations.worker import IntegrationWorker
 from app.modules.opportunities.models import Opportunity
@@ -359,6 +365,174 @@ async def test_opportunity_deleted_in_revnex_is_not_recreated(
     job = await _deal_job(ada, cid, worker)
     assert job["records_skipped"] == 1 and "deleted_in_revnex" in (job["error_summary"] or "")
     assert await count(database, Opportunity, ada.organization_id) == 0
+
+
+# --- company links and currency corrections (N7-02.1) ----------------------------------------
+
+
+async def _contact(actor: Actor, last_name: str = "Lovelace") -> dict[str, Any]:
+    items = (await actor.get("/api/v1/contacts")).json()["items"]
+    found: dict[str, Any] = next(c for c in items if c["last_name"] == last_name)
+    return found
+
+
+async def _company_id(actor: Actor, name: str) -> str:
+    items = (await actor.get("/api/v1/companies")).json()["items"]
+    return str(next(c["id"] for c in items if c["name"] == name))
+
+
+async def test_records_moved_to_an_unknown_company_are_unlinked_then_restored(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker
+) -> None:
+    ada: Actor = await register("ada")
+    person = {"firstname": "Ada", "lastname": "Lovelace", "email": "ada@acme.com"}
+    crm.hubspot.put("companies", "c1", EARLIER, name="Acme", domain="acme.com")
+    crm.hubspot.put("contacts", "p1", EARLIER, **person, associatedcompanyid="c1")
+    _deal(crm, "d1", EARLIER, _company="c1")
+    cid = (await connect_hubspot(ada, crm))["id"]
+    await sync(ada, cid, worker, sync_type="full")
+    acme = await _company_id(ada, "Acme")
+    assert (await _contact(ada))["company_id"] == acme
+    assert (await _opps(ada, cid))["Deal d1"]["company_id"] == acme
+
+    # Both move to a company REVNEX does not have.
+    moved = NOW - timedelta(hours=1)
+    crm.hubspot.put("contacts", "p1", moved, **person, associatedcompanyid="c9")
+    _deal(crm, "d1", moved, _company="c9")
+    jobs = await sync(ada, cid, worker, sync_type="full", object_types=["contact", "deal"])
+    for job in jobs[:2]:
+        assert job["records_updated"] == 1 and job["conflicts"] == 0
+        assert "association_pending:company: 1" in (job["error_summary"] or "")
+    assert (await _contact(ada))["company_id"] is None
+    assert (await _opps(ada, cid))["Deal d1"]["company_id"] is None
+
+    async def warnings() -> list[dict[str, Any]]:
+        items = (await ada.get(f"{BASE}/{cid}/events", params={"page_size": 100})).json()["items"]
+        return [e for e in items if e["event_type"] == "sync.company_links_missing"]
+
+    first = await warnings()
+    assert len(first) == 2 and all(e["level"] == "warning" for e in first)
+    await sync(ada, cid, worker, sync_type="full", object_types=["contact", "deal"])
+    assert len(await warnings()) == 2  # the same unresolved links are not reported again
+
+    # The company arrives: a COMPANY sync alone restores both links.
+    crm.hubspot.put("companies", "c9", NOW, name="Globex", domain="globex.com")
+    job = (await sync(ada, cid, worker, sync_type="incremental", object_types=["company"]))[0]
+    assert "restored 2 company link(s)" in (job["error_summary"] or "")
+    globex = await _company_id(ada, "Globex")
+    assert (await _contact(ada))["company_id"] == globex
+    assert (await _opps(ada, cid))["Deal d1"]["company_id"] == globex
+    again = (await sync(ada, cid, worker, sync_type="full", object_types=["company"]))[0]
+    assert "restored" not in (again["error_summary"] or "")  # idempotent
+
+
+async def test_restoring_links_stays_inside_the_organization(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker
+) -> None:
+    ada: Actor = await register("ada")
+    bob: Actor = await register("bob")
+    _deal(crm, "d1", EARLIER, _company="c9")
+    ada_cid = (await connect_hubspot(ada, crm))["id"]
+    await _deal_job(ada, ada_cid, worker)
+    # Another organization imports a company with the same CRM id.
+    crm.hubspot.portal_id = "777"
+    crm.hubspot.put("companies", "c9", EARLIER, name="Globex", domain="globex.com")
+    bob_cid = (await connect_hubspot(bob, crm, code="bob-code"))["id"]
+    job = (await sync(bob, bob_cid, worker, sync_type="full", object_types=["company"]))[0]
+    assert job["records_created"] == 1 and "restored" not in (job["error_summary"] or "")
+    assert (await _opps(ada, ada_cid))["Deal d1"]["company_id"] is None
+
+
+async def test_contacts_of_a_company_deleted_in_revnex_do_not_hold_the_cursor(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker
+) -> None:
+    ada: Actor = await register("ada")
+    crm.hubspot.put("companies", "c1", EARLIER, name="Acme", domain="acme.com")
+    cid = (await connect_hubspot(ada, crm))["id"]
+    await sync(ada, cid, worker, sync_type="full", object_types=["company"])
+    deleted = await ada.delete(f"/api/v1/companies/{await _company_id(ada, 'Acme')}")
+    assert deleted.status_code == 204
+    crm.hubspot.put(
+        "contacts", "p1", EARLIER, firstname="Ada", lastname="Lovelace", associatedcompanyid="c1"
+    )
+    job = (await sync(ada, cid, worker, sync_type="full", object_types=["contact"]))[0]
+    assert job["status"] == "completed" and job["records_created"] == 1
+    assert "association_deleted_in_revnex:company: 1" in (job["error_summary"] or "")
+    assert (await _contact(ada))["company_id"] is None
+
+
+async def test_filling_in_a_missing_currency_does_not_freeze_the_amount(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker
+) -> None:
+    ada: Actor = await register("ada")
+    crm.hubspot.undefined_properties = {"deal_currency_code"}  # single-currency portal
+    _deal(crm, "d1", amount="1000")
+    cid = (await connect_hubspot(ada, crm))["id"]
+    await _deal_job(ada, cid, worker)
+    url = f"{OPPS}/{(await _opps(ada, cid))['Deal d1']['id']}"
+    # An unrelated edit no longer needs the currency ...
+    staged = await ada.patch(url, json={"probability": "40"})
+    assert staged.status_code == 200 and staged.json()["currency"] is None
+    # ... and adding it does not disconnect the amount from the CRM.
+    assert (await ada.patch(url, json={"currency": "USD"})).status_code == 200
+    _deal(crm, "d1", NOW, amount="2500")
+    job = await _deal_job(ada, cid, worker, sync_type="incremental")
+    after = (await _opps(ada, cid))["Deal d1"]
+    assert (after["amount"], after["currency"]) == ("2500.00", "USD")
+    assert job["conflicts"] == 0
+    # The CRM starts to send the same currency, with a new amount.
+    crm.hubspot.undefined_properties = set()
+    _deal(crm, "d1", datetime.now(UTC), amount="3000", deal_currency_code="USD")
+    job = await _deal_job(ada, cid, worker)
+    after = (await _opps(ada, cid))["Deal d1"]
+    assert (after["amount"], after["currency"]) == ("3000.00", "USD")
+    assert job["conflicts"] == 0
+
+
+async def test_missing_company_warning_survives_a_failed_attempt(
+    register: Callable[..., Any],
+    crm: FakeCRM,
+    worker: IntegrationWorker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ada: Actor = await register("ada")
+    crm.hubspot.put(
+        "contacts", "p1", EARLIER, firstname="Ada", lastname="Lovelace", associatedcompanyid="c9"
+    )
+    cid = (await connect_hubspot(ada, crm))["id"]
+    original = HubSpotProvider.fetch_page
+
+    async def limited_after_page_1(self: HubSpotProvider, *args: Any, **kwargs: Any) -> RecordPage:
+        if kwargs["page_token"]:
+            raise ProviderError(ProviderErrorCode.RATE_LIMITED, "slow down")
+        return dataclasses.replace(await original(self, *args, **kwargs), next_page_token="2")
+
+    # Page 1 is committed; the job then fails and is scheduled for a retry.
+    monkeypatch.setattr(HubSpotProvider, "fetch_page", limited_after_page_1)
+    job = (await sync(ada, cid, worker, sync_type="full", object_types=["contact"]))[0]
+    assert job["status"] == "pending"
+    assert (await _contact(ada))["company_id"] is None
+    events = (await ada.get(f"{BASE}/{cid}/events")).json()["items"]
+    warned = [e for e in events if e["event_type"] == "sync.company_links_missing"]
+    assert len(warned) == 1 and warned[0]["metadata"]["external_ids"] == ["p1"]
+
+
+async def test_closed_deals_survive_unusable_crm_values(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker
+) -> None:
+    ada: Actor = await register("ada")
+    won = {"hs_is_closed_won": "true", "hs_is_closed": "true"}
+    _deal(crm, "d1", EARLIER, **won, closedate="2026-10-01T00:00:00Z")
+    cid = (await connect_hubspot(ada, crm))["id"]
+    await _deal_job(ada, cid, worker)
+    for hours, props in (
+        (3, {**won, "closedate": "31/03/2027"}),
+        (2, {"hs_is_closed_won": None, "hs_is_closed_lost": None, "hs_is_closed": "true"}),
+    ):
+        _deal(crm, "d1", NOW - timedelta(hours=hours), **props)
+        await _deal_job(ada, cid, worker)
+        deal = (await _opps(ada, cid))["Deal d1"]
+        assert (deal["status"], deal["actual_close_date"]) == ("won", "2026-10-01")
 
 
 # --- cursor safety and concurrency ----------------------------------------------------------

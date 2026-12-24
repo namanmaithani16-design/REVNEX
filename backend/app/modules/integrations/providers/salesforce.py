@@ -21,9 +21,9 @@ Salesforce hosts, so a tampered token response cannot redirect our requests
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
@@ -42,6 +42,7 @@ from app.modules.integrations.providers.base import (
     RecordPage,
     TokenSet,
     clean_str,
+    int_or_raw,
     parse_timestamp,
 )
 
@@ -156,48 +157,49 @@ def _token_error(response: httpx.Response) -> ProviderError:
     return error
 
 
-def _int_or_none(value: Any) -> int | None:
-    try:
-        return int(Decimal(str(value))) if value not in (None, "") else None
-    except (InvalidOperation, ValueError):
-        return None
+# Salesforce field -> (neutral field, parser) per object, presence semantics (see
+# ExternalRecord). The company domain is derived from the website by the
+# ingestion engine.
+_RECORD_FIELDS: dict[SyncObjectType, dict[str, tuple[str, Callable[[Any], Any]]]] = {
+    SyncObjectType.COMPANY: {
+        "Name": ("name", clean_str),
+        "Website": ("website", clean_str),
+        "Industry": ("industry", clean_str),
+        "NumberOfEmployees": ("employee_count", int_or_raw),
+        "BillingCountry": ("country", clean_str),
+        "Description": ("description", clean_str),
+    },
+    SyncObjectType.CONTACT: {
+        "FirstName": ("first_name", clean_str),
+        "LastName": ("last_name", clean_str),
+        "Email": ("email", clean_str),
+        "Phone": ("phone", clean_str),
+        "Title": ("job_title", clean_str),
+        "AccountId": ("company_external_id", clean_str),
+    },
+    SyncObjectType.LEAD: {
+        "FirstName": ("first_name", clean_str),
+        "LastName": ("last_name", clean_str),
+        "Email": ("email", clean_str),
+        "Phone": ("phone", clean_str),
+        "Title": ("job_title", clean_str),
+        "Company": ("company_name", clean_str),
+        "LeadSource": ("source_detail", clean_str),
+    },
+}
 
 
 def _normalize(object_type: SyncObjectType, row: Mapping[str, Any]) -> dict[str, Any]:
-    if object_type is SyncObjectType.COMPANY:
-        return {
-            "name": clean_str(row.get("Name")),
-            "domain": None,  # derived from the website by the ingestion engine
-            "website": clean_str(row.get("Website")),
-            "industry": clean_str(row.get("Industry")),
-            "employee_count": _int_or_none(row.get("NumberOfEmployees")),
-            "country": clean_str(row.get("BillingCountry")),
-            "description": clean_str(row.get("Description")),
-        }
-    if object_type is SyncObjectType.CONTACT:
-        return {
-            "first_name": clean_str(row.get("FirstName")),
-            "last_name": clean_str(row.get("LastName")),
-            "email": clean_str(row.get("Email")),
-            "phone": clean_str(row.get("Phone")),
-            "job_title": clean_str(row.get("Title")),
-            "company_external_id": clean_str(row.get("AccountId")),
-        }
-    if object_type is SyncObjectType.LEAD:
-        return {
-            "first_name": clean_str(row.get("FirstName")),
-            "last_name": clean_str(row.get("LastName")),
-            "email": clean_str(row.get("Email")),
-            "phone": clean_str(row.get("Phone")),
-            "job_title": clean_str(row.get("Title")),
-            "company_name": clean_str(row.get("Company")),
-            "source_detail": clean_str(row.get("LeadSource")),
-        }
+    # Only fields Salesforce returned; queried-but-empty ones are null (= cleared).
     if object_type is SyncObjectType.DEAL:
-        # Presence semantics (see ExternalRecord): only fields Salesforce
-        # returned; queried-but-empty fields come back as null (= cleared).
         # Raw values: Amount / Probability are Decimals (exact JSON parsing).
         return {field: row[name] for name, field in _OPPORTUNITY_FIELDS.items() if name in row}
+    if object_type in _RECORD_FIELDS:
+        return {
+            field: parse(row[name])
+            for name, (field, parse) in _RECORD_FIELDS[object_type].items()
+            if name in row
+        }
     raise ProviderError(ProviderErrorCode.UNSUPPORTED, f"Salesforce does not sync {object_type}")
 
 

@@ -29,7 +29,7 @@ used; the authorization code is protected by the client secret and the
 one-time, user-bound ``state``.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -50,6 +50,7 @@ from app.modules.integrations.providers.base import (
     RecordPage,
     TokenSet,
     clean_str,
+    int_or_raw,
     parse_timestamp,
     retry_after_seconds,
 )
@@ -192,32 +193,42 @@ def _industry(value: Any) -> str | None:
     return text_value.replace("_", " ").title() if text_value else None
 
 
+# HubSpot property -> (neutral field, parser), presence semantics as for deals.
+_COMPANY_PROPERTIES: dict[str, tuple[str, Callable[[Any], Any]]] = {
+    "name": ("name", clean_str),
+    "domain": ("domain", clean_str),
+    "website": ("website", clean_str),
+    "industry": ("industry", _industry),
+    "numberofemployees": ("employee_count", int_or_raw),
+    "country": ("country", clean_str),
+    "description": ("description", clean_str),
+}
+_CONTACT_PROPERTIES: dict[str, tuple[str, Callable[[Any], Any]]] = {
+    "firstname": ("first_name", clean_str),
+    "lastname": ("last_name", clean_str),
+    "email": ("email", clean_str),
+    "phone": ("phone", clean_str),
+    "jobtitle": ("job_title", clean_str),
+    "associatedcompanyid": ("company_external_id", clean_str),
+}
+
+
 def _normalize(object_type: SyncObjectType, props: Mapping[str, Any]) -> dict[str, Any]:
-    if object_type is SyncObjectType.COMPANY:
-        return {
-            "name": clean_str(props.get("name")),
-            "domain": clean_str(props.get("domain")),
-            "website": clean_str(props.get("website")),
-            "industry": _industry(props.get("industry")),
-            "employee_count": _int_or_none(props.get("numberofemployees")),
-            "country": clean_str(props.get("country")),
-            "description": clean_str(props.get("description")),
-        }
-    if object_type is SyncObjectType.CONTACT:
-        return {
-            "first_name": clean_str(props.get("firstname")),
-            "last_name": clean_str(props.get("lastname")),
-            "email": clean_str(props.get("email")),
-            "phone": clean_str(props.get("phone")),
-            "job_title": clean_str(props.get("jobtitle")),
-            "company_external_id": clean_str(props.get("associatedcompanyid")),
-        }
+    # Only properties HubSpot actually returned: a defined-but-empty one is
+    # returned as null (= cleared), an undefined one is omitted (= unknown).
     if object_type is SyncObjectType.DEAL:
-        # Only properties HubSpot actually returned: a defined-but-empty one is
-        # returned as null (= cleared), an undefined one is omitted (= unknown).
         return {
             field: clean_str(props[prop])
             for prop, field in _DEAL_PROPERTIES.items()
+            if prop in props
+        }
+    if object_type in (SyncObjectType.COMPANY, SyncObjectType.CONTACT):
+        properties = (
+            _COMPANY_PROPERTIES if object_type is SyncObjectType.COMPANY else _CONTACT_PROPERTIES
+        )
+        return {
+            field: parse(props[prop])
+            for prop, (field, parse) in properties.items()
             if prop in props
         }
     raise ProviderError(ProviderErrorCode.UNSUPPORTED, f"HubSpot does not sync {object_type}")
