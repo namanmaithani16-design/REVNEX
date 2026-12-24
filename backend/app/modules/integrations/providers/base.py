@@ -116,6 +116,11 @@ class ExternalRecord:
     external_id: str
     updated_at: datetime | None
     fields: dict[str, Any]
+    # Links ("company", "contact") the provider should have named but could not
+    # read: left alone and reported, never taken for "no company".
+    unknown_links: tuple[str, ...] = ()
+    # True when reading them FAILED, so another attempt may succeed.
+    retry_links: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -6,6 +6,7 @@ import json
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -29,8 +30,9 @@ from app.modules.integrations.providers.base import (
     ConnectionAccess,
     ProviderError,
     ProviderErrorCode,
+    RecordPage,
 )
-from app.modules.integrations.providers.hubspot import HubSpotProvider
+from app.modules.integrations.providers.hubspot import HubSpotProvider, _parse_links
 from app.modules.integrations.providers.salesforce import SalesforceProvider
 from app.modules.integrations.webhooks import (
     MAX_SALESFORCE_NOTIFICATIONS,
@@ -771,6 +773,192 @@ async def test_hubspot_deal_fields_distinguish_missing_from_cleared(
     assert fields["company_external_id"] == "c9" and fields["contact_external_id"] == "p9"
     assert "probability" not in fields  # scale undocumented: never mapped
     assert ("GET", "/crm/v3/objects/deals") in crm.hubspot.calls
+
+
+ASSOCIATIONS = "/crm/associations/2026-09/deals"
+
+
+async def _deal_page(crm: FakeCRM, http: httpx.AsyncClient, *, full: bool = False) -> RecordPage:
+    crm.hubspot.access_tokens.add("tok")
+    return await HubSpotProvider(http, integration_settings()).fetch_page(
+        ConnectionAccess("tok", {}),
+        SyncObjectType.DEAL,
+        since=None if full else datetime(2026, 1, 1, tzinfo=UTC),
+        page_token=None,
+        page_size=50,
+    )
+
+
+@pytest.mark.parametrize("full", [True, False])
+async def test_hubspot_deal_links_are_read_by_every_sync(
+    crm: FakeCRM, http: httpx.AsyncClient, full: bool
+) -> None:
+    now = datetime.now(UTC)
+    crm.hubspot.put("deals", "d1", now, _company=["30", "4", "200"], _primary="200", _contact="7")
+    crm.hubspot.put("deals", "d2", now, _company=["30", "4"], _contact=["12", "9"])
+    crm.hubspot.put("deals", "d3", now)
+    page = await _deal_page(crm, http, full=full)
+    links = {
+        r.external_id: (r.fields["company_external_id"], r.fields["contact_external_id"])
+        for r in page.records
+    }
+    # The primary company; without one the lowest id (stable); None = "no association".
+    assert links == {"d1": ("200", "7"), "d2": ("4", "9"), "d3": (None, None)}
+    assert all(r.unknown_links == () and not r.retry_links for r in page.records)
+    calls = [path for _, path in crm.hubspot.calls if path.startswith(ASSOCIATIONS)]
+    assert calls == [  # one call per page and object, however many deals
+        f"{ASSOCIATIONS}/companies/batch/read",
+        f"{ASSOCIATIONS}/contacts/batch/read",
+    ]
+
+
+async def test_hubspot_links_are_only_read_for_deals(crm: FakeCRM, http: httpx.AsyncClient) -> None:
+    await _deal_page(crm, http)  # an empty page
+    crm.hubspot.put("contacts", "p1", datetime.now(UTC), firstname="Ada")
+    await HubSpotProvider(http, integration_settings()).fetch_page(
+        ConnectionAccess("tok", {}),
+        SyncObjectType.CONTACT,
+        since=None,
+        page_token=None,
+        page_size=50,
+    )
+    assert not [path for _, path in crm.hubspot.calls if path.startswith(ASSOCIATIONS)]
+
+
+@pytest.mark.parametrize(
+    ("errors", "silence", "unknown", "retry"),
+    [
+        (1, 0, (), False),  # answered when asked again
+        (0, 1, (), False),
+        (99, 0, ("company", "contact"), True),
+        (0, 99, ("company", "contact"), False),  # not mentioned is not "no company"
+    ],
+)
+async def test_hubspot_partial_association_answers(
+    crm: FakeCRM,
+    http: httpx.AsyncClient,
+    errors: int,
+    silence: int,
+    unknown: tuple[str, ...],
+    retry: bool,
+) -> None:
+    for deal_id in ("d1", "d2"):
+        crm.hubspot.put("deals", deal_id, datetime.now(UTC), _company="c1", _contact="p1")
+    crm.hubspot.association_errors = {"d1": errors}
+    crm.hubspot.association_silence = {"d1": silence}
+    first, second = (await _deal_page(crm, http)).records
+    assert (first.unknown_links, first.retry_links) == (unknown, retry)
+    assert ("company_external_id" in first.fields) == (not unknown)
+    assert second.fields["company_external_id"] == "c1" and second.unknown_links == ()
+
+
+async def test_a_failed_link_is_retried_even_if_the_second_answer_is_silent() -> None:
+    error = {"category": "INTERNAL_ERROR", "context": {"fromObjectId": ["1"]}}
+    answers = [
+        {"status": "COMPLETE", "results": [], "errors": [error]},
+        {"status": "COMPLETE", "results": []},
+    ]
+    transport = httpx.MockTransport(lambda _request: httpx.Response(207, json=answers.pop(0)))
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = HubSpotProvider(client, integration_settings())
+        assert await provider._read_links("companies", {"1"}, {}) == ({}, {"1"})
+    assert answers == []
+
+
+async def test_hubspot_failed_association_request_fails_the_page(
+    crm: FakeCRM, http: httpx.AsyncClient
+) -> None:
+    crm.hubspot.put("deals", "d1", datetime.now(UTC), _company="c1")
+    crm.hubspot.fail(ASSOCIATIONS, 503)
+    with pytest.raises(ProviderError) as failed:
+        await _deal_page(crm, http)
+    assert failed.value.retryable  # nothing stored, the job reads the page again
+
+
+@pytest.mark.parametrize(
+    ("data", "links", "failed"),
+    [
+        ({"results": [{"from": {"id": "1"}, "to": []}]}, {"1": None}, set()),
+        # Answers that cannot be understood are unknown, never "none".
+        ({"results": [{"from": {"id": "1"}}, "x", {"from": {"id": "9"}, "to": []}]}, {}, {"1"}),
+        ({"results": [{"from": {"id": "1"}, "to": [{"id": "5"}]}]}, {}, {"1"}),
+        # An error that names no deal concerns every deal without an answer.
+        (
+            {
+                "results": [{"from": {"id": "1"}, "to": [{"toObjectId": 5}]}],
+                "errors": [{"category": "INTERNAL_ERROR"}],
+            },
+            {"1": "5"},
+            {"2"},
+        ),
+        # ... also one with an empty list, but not one HubSpot names as "none".
+        (
+            {
+                "results": [{"from": {"id": "1"}, "to": []}],
+                "errors": [
+                    {"category": "INTERNAL_ERROR"},
+                    {
+                        "subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND",
+                        "context": {"fromObjectId": ["2"]},
+                    },
+                ],
+            },
+            {"2": None},
+            {"1"},
+        ),
+        # An error about a deal outweighs an empty answer for it.
+        (
+            {
+                "results": [{"from": {"id": "1"}, "to": []}],
+                "errors": [{"category": "X", "context": {"ids": ["1"]}}],
+            },
+            {},
+            {"1"},
+        ),
+    ],
+)
+def test_hubspot_association_answers_are_read_defensively(
+    data: dict[str, Any], links: dict[str, str | None], failed: set[str]
+) -> None:
+    assert _parse_links({"status": "COMPLETE", **data}, {"1", "2"}) == (links, failed)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"errors": ["boom"]},  # malformed errors
+        {"errors": {"category": "X"}},
+        {"errors": [{"category": "X", "context": "deal 1"}]},
+        {"numErrors": 1},  # an error that is counted but not shown
+        {"numErrors": 2, "errors": [{"subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND"}]},
+        {"status": "CANCELED"},
+        {"status": "PROCESSING"},
+        {"status": None},
+        {"results": [{"from": {"id": "1"}, "to": [], "paging": {"next": {"after": "x"}}}]},
+        {"results": [{"from": {"id": "1"}, "to": None}]},
+        {"results": [{"from": {"id": "1"}, "to": [{"id": "5"}]}]},
+    ],
+)
+def test_an_unreliable_answer_never_confirms_that_there_is_no_link(answer: dict[str, Any]) -> None:
+    reliable = {"status": "COMPLETE", "results": [{"from": {"id": "1"}, "to": []}]}
+    assert _parse_links(reliable, {"1"}) == ({"1": None}, set())
+    # The link is kept, and the deal is read again.
+    assert _parse_links({**reliable, **answer}, {"1"}) == ({}, {"1"})
+
+
+def test_a_canceled_answer_is_not_used_at_all() -> None:
+    results = [{"from": {"id": "1"}, "to": [{"toObjectId": 5}]}]
+    assert _parse_links({"status": "CANCELED", "results": results}, {"1", "2"}) == ({}, {"1", "2"})
+
+
+def test_an_empty_list_never_hides_a_link_of_the_same_answer() -> None:
+    linked = {"from": {"id": "1"}, "to": [{"toObjectId": 5}]}
+    empty: dict[str, Any] = {"from": {"id": "1"}, "to": []}
+    for results in ([linked, empty], [empty, linked]):
+        assert _parse_links({"status": "COMPLETE", "results": results}, {"1"}) == (
+            {"1": "5"},
+            set(),
+        )
 
 
 async def test_salesforce_opportunity_amounts_are_decimals_and_currency_is_detected(

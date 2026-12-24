@@ -54,6 +54,10 @@ class FakeHubSpot:
     # Properties this portal does not define. HubSpot (documented) omits a
     # requested-but-undefined property and returns a defined-but-empty one as null.
     undefined_properties: set[str] = field(default_factory=set)
+    # Deals the associations endpoint reports an error for / says nothing about,
+    # and for how many more calls.
+    association_errors: dict[str, int] = field(default_factory=dict)
+    association_silence: dict[str, int] = field(default_factory=dict)
 
     # --- data helpers --------------------------------------------------------------
     def put(self, kind: str, record_id: str, modified: datetime, **props: Any) -> None:
@@ -136,6 +140,8 @@ class FakeHubSpot:
                 401, json={"status": "error", "category": "EXPIRED_AUTHENTICATION"}
             )
         parts = path.strip("/").split("/")
+        if parts[:4] == ["crm", "associations", "2026-09", "deals"] and len(parts) == 7:
+            return self._associations(parts[4], json.loads(request.content)["inputs"])
         if parts[:3] == ["crm", "v3", "objects"] and len(parts) >= 4:
             kind = parts[3]
             records = self.objects.get(kind, {})
@@ -145,11 +151,8 @@ class FakeHubSpot:
                 limit = int(params.get("limit", "10"))
                 start = int(params.get("after", "0"))
                 ids = sorted(records)
-                wants = set(filter(None, params.get("associations", "").split(",")))
                 requested = [p for p in params.get("properties", "").split(",") if p]
-                return self._page(
-                    ids, records, start, limit, modified_key, wants, requested or None
-                )
+                return self._page(ids, records, start, limit, modified_key, requested or None)
             if request.method == "POST" and len(parts) == 5 and parts[4] == "search":
                 body = json.loads(request.content)
                 if "after" in body and not isinstance(body["after"], int):
@@ -172,10 +175,47 @@ class FakeHubSpot:
                     int(body.get("after", 0)),
                     int(body["limit"]),
                     modified_key,
-                    set(),  # search results carry no associations (documented)
                     body.get("properties"),
                 )
         return httpx.Response(404, json={"status": "error", "category": "OBJECT_NOT_FOUND"})
+
+    def _associations(self, kind: str, inputs: list[dict[str, str]]) -> httpx.Response:
+        """Batch read of a deal's ``_company`` / ``_contact`` (one id or a list;
+        ``_primary`` names the primary company).
+
+        The shape of ``results`` follows HubSpot's associations guide. The
+        ``errors`` of a 207 answer are NOT described there: they are modelled on
+        what developers report, and need checking against a real portal."""
+        noun = "company" if kind == "companies" else "contact"
+        results: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        for deal_id in (item["id"] for item in inputs):
+            if self.association_silence.get(deal_id, 0) > 0:
+                self.association_silence[deal_id] -= 1
+                continue
+            error = {"status": "error", "context": {"fromObjectId": [deal_id]}}
+            if self.association_errors.get(deal_id, 0) > 0:
+                self.association_errors[deal_id] -= 1
+                errors.append(error | {"category": "INTERNAL_ERROR"})
+                continue
+            deal = self.objects["deals"].get(deal_id, {})
+            stored = deal.get(f"_{noun}")
+            linked = stored if isinstance(stored, list) else [stored] if stored else []
+            if not linked:
+                sub_category = "crm.associations.NO_ASSOCIATIONS_FOUND"
+                errors.append(error | {"category": "OBJECT_NOT_FOUND", "subCategory": sub_category})
+                continue
+            to = []
+            for record_id in linked:
+                types = [{"category": "HUBSPOT_DEFINED", "typeId": 341, "label": None}]
+                if noun == "company" and record_id == deal.get("_primary"):
+                    types.append({"category": "HUBSPOT_DEFINED", "typeId": 5, "label": "Primary"})
+                to.append({"toObjectId": record_id, "associationTypes": types})
+            results.append({"from": {"id": deal_id}, "to": to})
+        body: dict[str, Any] = {"status": "COMPLETE", "results": results}
+        if errors:
+            body |= {"numErrors": len(errors), "errors": errors}
+        return httpx.Response(207 if errors else 200, json=body)
 
     def _page(
         self,
@@ -184,7 +224,6 @@ class FakeHubSpot:
         start: int,
         limit: int,
         modified_key: str,
-        associations: set[str] | None = None,
         requested: list[str] | None = None,
     ) -> httpx.Response:
         chunk = ids[start : start + limit]
@@ -199,21 +238,7 @@ class FakeHubSpot:
                     for name in requested
                     if name not in self.undefined_properties
                 }
-            entry: dict[str, Any] = {
-                "id": rid,
-                "properties": props,
-                "updatedAt": stored[modified_key],
-            }
-            links: dict[str, Any] = {}
-            for kind, key, label in (
-                ("companies", "_company", "deal_to_company"),
-                ("contacts", "_contact", "deal_to_contact"),
-            ):
-                if associations and kind in associations and key in records[rid]:
-                    links[kind] = {"results": [{"id": records[rid][key], "type": label}]}
-            if links:
-                entry["associations"] = links
-            return entry
+            return {"id": rid, "properties": props, "updatedAt": stored[modified_key]}
 
         body: dict[str, Any] = {"results": [item(rid) for rid in chunk]}
         if start + limit < len(ids):
