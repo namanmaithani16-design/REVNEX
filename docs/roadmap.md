@@ -42,7 +42,7 @@ Done in Sprint 2.5: ~~PostgreSQL Row-Level Security~~, ~~restricted application 
 | HubSpot deal → company links during incremental sync | HubSpot search results carry no associations | Links come from full syncs; incremental syncs keep the existing link |
 | Re-encrypting all credentials on key rotation in one command | Needs a cross-tenant maintenance job | Credentials are re-encrypted when next used; keep old keys until then |
 | Retention policy for staged external records | Scope | Staged deals stay until the connection is deleted |
-| Trusted-proxy configuration for client IPs | Deployment concern | Behind a proxy, IP-based rate limits count all users together (per-email limits and the login throttle still apply) |
+| Trusted-proxy configuration for production | Handled for the Docker Compose stack in N7-01: the backend trusts `X-Forwarded-For` only from nginx's fixed address, so IP-based rate limits see the client address nginx sees. A real deployment must set its own trusted addresses, which depend on the hosting chosen | If another proxy or load balancer sits in front of nginx, IP-based rate limits count all users behind it together until it is configured as trusted (per-email limits and the login throttle still apply) |
 | Frontend bundle splitting | Scope | One ~490 kB JS bundle (151 kB gzipped) |
 
 ## Security work still open before any public deployment

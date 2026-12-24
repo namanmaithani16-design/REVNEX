@@ -22,6 +22,16 @@
 
 name: revnex
 
+# N7-01 proxy trust boundary. nginx (the `frontend` service) reaches the
+# backend over the dedicated `proxy` network, whose subnet is pinned below, at
+# this ONE fixed address. The backend trusts X-Forwarded-For only from this
+# address (FORWARDED_ALLOW_IPS), so the auth rate limits see each real client
+# instead of one shared nginx address. Never widen this to the subnet (its
+# gateway is where direct calls to the published backend port come from) or
+# to "*". The address sits outside the network's ip_range, so Docker never
+# hands it to another container.
+x-proxy-address: &proxy-address 172.30.250.10
+
 x-backend-environment: &backend-environment
   ENVIRONMENT: ${ENVIRONMENT:-development}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -113,7 +123,13 @@ services:
       context: ../backend
     image: revnex-backend:local
     restart: unless-stopped
-    environment: *backend-environment
+    environment:
+      <<: *backend-environment
+      # Read by uvicorn: the only peer whose X-Forwarded-For is believed.
+      FORWARDED_ALLOW_IPS: *proxy-address
+    networks:
+      - default # postgres and redis
+      - proxy # nginx
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -160,6 +176,21 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:${FRONTEND_HOST_PORT:-3000}:8080"
+    # nginx needs only the backend, so it joins only the proxy network.
+    networks:
+      proxy:
+        ipv4_address: *proxy-address
+
+networks:
+  # The default network (postgres, redis, migrate, backend, worker) is unchanged.
+  proxy:
+    ipam:
+      config:
+        - subnet: 172.30.250.0/24
+          gateway: 172.30.250.1
+          # Dynamic addresses come only from .128-.255, so the fixed nginx
+          # address (.10) can never be given to another container.
+          ip_range: 172.30.250.128/25
 
 volumes:
   postgres_data:

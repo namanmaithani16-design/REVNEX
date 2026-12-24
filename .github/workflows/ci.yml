@@ -239,6 +239,10 @@ jobs:
           # and that /auth/me is.
           REVNEX_CHECK_AUTH_WRITES: "1"
         run: bash infrastructure/check-compression.sh http://127.0.0.1:3000
+      - name: Proxy-aware auth rate limits (N7-01)
+        # Throwaway CI stack only: sends failed sign-ins from fixed addresses on
+        # the proxy network, through nginx and directly to the backend.
+        run: bash infrastructure/check-proxy-rate-limit.sh
       - name: Show logs on failure
         if: failure()
         run: docker compose --profile app logs
