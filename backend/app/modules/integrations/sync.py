@@ -37,7 +37,12 @@ from app.db.session import Database
 from app.db.tenancy import set_current_organization
 from app.modules.integrations.credentials import get_access, get_connection
 from app.modules.integrations.crypto import DecryptionError, EncryptionNotConfiguredError
-from app.modules.integrations.ingestion import IngestionEngine, IngestionStats
+from app.modules.integrations.ingestion import (
+    MAX_SAMPLE_IDS,
+    IngestionEngine,
+    IngestionStats,
+    MissingLink,
+)
 from app.modules.integrations.jobs import (
     IntegrationRuntime,
     backoff_seconds,
@@ -47,6 +52,7 @@ from app.modules.integrations.models import (
     ConnectionStatus,
     ExternalObject,
     ExternalRecordMapping,
+    IntegrationConnection,
     SyncCursor,
     SyncJob,
     SyncObjectType,
@@ -397,6 +403,7 @@ async def _execute(
                         newest_seen is None or record.updated_at > newest_seen
                     ):
                         newest_seen = record.updated_at
+                _warn_missing_links(session, connection_row, job, engine.missing_links)
                 # Stored priorities (Sprint 4E-3b.3): once per page, last.
                 await engine.invalidate_priorities()
                 _copy_stats(job, stats)
@@ -420,6 +427,9 @@ async def _execute(
         ) from None
     except (DecryptionError, EncryptionNotConfiguredError) as exc:
         raise _JobFailureError("credentials_unreadable", str(exc), retryable=False) from None
+
+    if object_type is SyncObjectType.COMPANY:
+        await _restore_company_links(database, organization_id, connection_id, stats, actor)
 
     # Success: advance the cursor (only now, after every page was stored).
     async with await _tenant_session(database, organization_id) as session:
@@ -470,6 +480,75 @@ async def _execute(
                 )
         await session.commit()
     return stats
+
+
+def _warn_missing_links(
+    session: AsyncSession,
+    connection: IntegrationConnection,
+    job: SyncJob,
+    missing: list[MissingLink],
+) -> None:
+    """Warn about records stored without their CRM company.
+
+    Written in the SAME transaction as those records: both are saved or
+    neither is. A job that fails later cannot lose the warning, and its retry
+    does not repeat it (the records are then already waiting)."""
+    for deleted, problem, advice in (
+        (
+            False,
+            "a company that is not in REVNEX",
+            "Sync companies: the link is restored once that company is imported. If the company "
+            "sync skips it (no name) or reports duplicate_in_source, correct it in the CRM or "
+            "choose a company in REVNEX.",
+        ),
+        (
+            True,
+            "a company that was deleted in REVNEX",
+            "It is not imported again: choose another company in REVNEX or in the CRM.",
+        ),
+    ):
+        ids = [link.external_id for link in missing if link.deleted_in_revnex is deleted]
+        if not ids:
+            continue
+        record_integration_event(
+            session,
+            connection,
+            "sync.company_links_missing",
+            f"{len(ids)} {job.object_type} record(s) belong to {problem}, so they have no "
+            f"company. {advice} CRM record ids: {', '.join(ids[:5])}",
+            level="warning",
+            metadata={
+                "job_id": str(job.id),
+                "object_type": job.object_type,
+                "reason": "deleted_in_revnex" if deleted else "not_imported",
+                "count": len(ids),
+                "external_ids": ids[:MAX_SAMPLE_IDS],
+            },
+        )
+
+
+async def _restore_company_links(
+    database: Database,
+    organization_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    stats: IngestionStats,
+    actor_user_id: uuid.UUID | None,
+) -> None:
+    """Companies were synced: link the contacts and deals that waited for one
+    of them (Sprint N7-02.1). Their own cursors have already moved past them,
+    so no later contact / deal sync would. One transaction per batch."""
+    after: uuid.UUID | None = None
+    while True:
+        async with await _tenant_session(database, organization_id) as session:
+            connection = await get_connection(session, organization_id, connection_id)
+            if connection is None:
+                return
+            engine = IngestionEngine(session, connection, stats, actor_user_id=actor_user_id)
+            after = await engine.restore_company_links(after)
+            await engine.invalidate_priorities()  # last step before the commit
+            await session.commit()
+        if after is None:
+            return
 
 
 async def _has_unmapped_staged_deals(

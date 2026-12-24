@@ -205,10 +205,17 @@ async def update_opportunity(
             changes.setdefault("actual_close_date", None)
         elif changes.get("actual_close_date") is None and opportunity.actual_close_date is None:
             changes["actual_close_date"] = _today().date()
+    # A CRM deal may have an amount without a currency (the CRM did not say).
+    # Only a change to the amount or the currency has to settle that; editing
+    # the stage or the owner of such a deal must stay possible.
+    money_changed = any(
+        name in changes and changes[name] != getattr(opportunity, name)
+        for name in ("amount", "currency")
+    )
     try:
         check_consistency(
             status=new_status,
-            amount=changes.get("amount", opportunity.amount),
+            amount=changes.get("amount", opportunity.amount) if money_changed else None,
             currency=changes.get("currency", opportunity.currency),
             actual_close_date=changes.get("actual_close_date", opportunity.actual_close_date),
         )
