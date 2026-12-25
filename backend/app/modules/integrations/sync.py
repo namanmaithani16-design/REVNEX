@@ -371,6 +371,7 @@ async def _execute(
     initial_since = since
     newest_seen = since
     page_token: str | None = None
+    previous_versions: set[tuple[str, datetime]] = set()
     try:
         access = await _with_access(database, runtime, provider, organization_id, connection_id)
         while True:
@@ -386,7 +387,13 @@ async def _execute(
                 page_token,
             )
             access = page[1]
-            records = page[0].records
+            # Pages may overlap at their boundary: a record already read on the
+            # page before, in the same version, is not counted twice.
+            versions = {(r.external_id, r.updated_at) for r in page[0].records if r.updated_at}
+            records = [
+                r for r in page[0].records if (r.external_id, r.updated_at) not in previous_versions
+            ]
+            previous_versions = versions
             async with await _tenant_session(database, organization_id) as session:
                 job = await _load_job(session, organization_id, job_id)
                 connection_row = await get_connection(session, organization_id, connection_id)
@@ -418,8 +425,11 @@ async def _execute(
             if page[0].next_page_token:
                 page_token = page[0].next_page_token
                 continue
-            if page[0].restart_from_cursor and newest_seen is not None and newest_seen != since:
-                since, page_token = newest_seen, None  # e.g. HubSpot's 10,000-result cap
+            if page[0].needs_full_read and since is not None:
+                logger.info(
+                    "Incremental sync continues as a full read", extra={"job_id": str(job_id)}
+                )
+                since, page_token = None, None
                 continue
             break
     except ProviderError as exc:

@@ -21,6 +21,7 @@ from sqlalchemy import select, text, update
 from sqlalchemy.exc import DBAPIError
 
 from app.core.config import Settings
+from app.db.repository import is_data_error
 from app.db.session import Database
 from app.db.tenancy import set_current_organization
 from app.modules.audit.models import AuditEvent
@@ -556,6 +557,38 @@ async def test_one_bad_record_does_not_roll_back_the_others(
     assert names == {"First", "Third"}
 
 
+async def test_text_postgresql_cannot_store_does_not_stop_the_sync(
+    register: Callable[..., Any], crm: FakeCRM, worker: IntegrationWorker
+) -> None:
+    ada: Actor = await register("ada")
+    now = datetime.now(UTC)
+    crm.hubspot.put("companies", "a", now, name="Fi\x00rst", domain="first.com")
+    crm.hubspot.put("companies", "b", now, name="Second", domain="second.com")
+    cid = (await connect_hubspot(ada, crm))["id"]
+    job = (await sync(ada, cid, worker, sync_type="full", object_types=["company"]))[0]
+    assert job["records_created"] == 2 and "removed_characters:name" in job["error_summary"]
+    names = {c["name"] for c in (await ada.get("/api/v1/companies")).json()["items"]}
+    assert names == {"First", "Second"}
+
+
+async def test_real_database_errors_are_told_apart(app_database: Database) -> None:
+    async def error(statement: str, **values: Any) -> DBAPIError:
+        async with app_database.session_factory() as session:
+            with pytest.raises(DBAPIError) as caught:
+                await session.execute(text(statement), values)
+            return caught.value
+
+    assert is_data_error(await error("SELECT CAST(:v AS text)", v="a\x00b"))
+    assert is_data_error(await error("SELECT CAST(:v AS text)", v="\ud83d"))
+    assert is_data_error(await error("SELECT CAST(:v AS integer)", v=2**40))
+    assert not is_data_error(await error("SELECT * FROM no_such_table"))
+    async with app_database.session_factory() as session:
+        await session.execute(text("SET LOCAL statement_timeout = 20"))
+        with pytest.raises(DBAPIError) as timeout:
+            await session.execute(text("SELECT pg_sleep(5)"))
+    assert not is_data_error(timeout.value)
+
+
 # --- tokens, failures, retries ------------------------------------------------------------
 
 
@@ -946,6 +979,71 @@ async def test_hubspot_webhook_is_verified_deduplicated_and_routed(
     # path is not an endpoint any more.
     salesforce = await public.post("/api/v1/webhooks/salesforce", content=b"<soap/>")
     assert salesforce.status_code == 404
+
+
+async def test_a_notification_during_a_running_sync_queues_another_one(
+    register: Callable[..., Any],
+    crm: FakeCRM,
+    worker: IntegrationWorker,
+    clients: Callable[[], AsyncClient],
+    database: Database,
+) -> None:
+    ada: Actor = await register("ada")
+    seed_hubspot(crm)
+    cid = (await connect_hubspot(ada, crm))["id"]
+    created = await ada.post(f"{BASE}/{cid}/sync", json={"object_types": ["contact"]})
+    job_id = uuid.UUID(created.json()["jobs"][0]["id"])
+    for message in await worker.queue.read("busy-worker", block_ms=20, count=10):
+        await worker.queue.ack(message.message_id)
+
+    async def set_job(status: str) -> None:
+        async with database.session_factory() as session:
+            await session.execute(
+                update(SyncJob)
+                .where(SyncJob.id == job_id)
+                .values(status=status, worker_id="busy", heartbeat_at=datetime.now(UTC))
+            )
+            await session.commit()
+
+    async def waiting() -> list[str]:
+        async with database.session_factory() as session:
+            rows = await session.scalars(
+                select(WebhookEvent.processing_status).order_by(WebhookEvent.received_at)
+            )
+            return list(rows)
+
+    await set_job("running")
+    public = clients()
+    # Two different changes with the same event id: HubSpot allows that.
+    for person in (1, 2):
+        event = {
+            "eventId": 77,
+            "portalId": 12345,
+            "subscriptionType": "contact.propertyChange",
+            "objectId": person,
+            "attemptNumber": 0,
+        }
+        for attempt in (0, 1):  # the second delivery is only a repeat
+            body, headers = _webhook([event | {"attemptNumber": attempt}])
+            answer = await public.post("/api/v1/webhooks/hubspot", content=body, headers=headers)
+            assert answer.json()["duplicates"] == attempt
+    assert sorted(str(r) for r in await drain(worker)) == ["coalesced", "deferred"]
+    assert await waiting() == ["received", "processed"]  # one waits for all
+
+    await set_job("completed")
+    async with database.session_factory() as session:
+        await session.execute(
+            update(WebhookEvent).values(received_at=WebhookEvent.received_at - timedelta(hours=1))
+        )
+        await session.commit()
+    await worker.sweep_once()
+    assert "processed" in await drain(worker)
+    assert await waiting() == ["processed", "processed"]
+    jobs = (await ada.get(f"{BASE}/{cid}/sync-jobs")).json()["items"]
+    assert [(j["trigger"], j["status"]) for j in jobs[:2]] == [
+        ("webhook", "completed"),
+        ("manual", "completed"),
+    ]
 
 
 # --- tenant isolation ---
