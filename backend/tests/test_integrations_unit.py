@@ -277,9 +277,7 @@ async def test_hubspot_full_sync_paging_and_normalization(
     assert seen == ["100", "101", "102", "103", "104"]
 
 
-async def test_hubspot_incremental_search_and_result_cap(
-    crm: FakeCRM, http: httpx.AsyncClient
-) -> None:
+async def test_hubspot_incremental_search(crm: FakeCRM, http: httpx.AsyncClient) -> None:
     old, new = datetime.now(UTC) - timedelta(days=3), datetime.now(UTC)
     crm.hubspot.put("contacts", "1", old, firstname="Old", lastname="One")
     crm.hubspot.put(
@@ -297,17 +295,7 @@ async def test_hubspot_incremental_search_and_result_cap(
     assert [r.external_id for r in page.records] == ["2"]
     assert page.records[0].fields["company_external_id"] == "100"
     assert ("POST", "/crm/v3/objects/contacts/search") in crm.hubspot.calls
-    # Near the 10,000-result cap the provider asks the engine to restart from the cursor.
-    for i in range(3):
-        crm.hubspot.put("contacts", f"x{i}", new, firstname="A", lastname="B")
-    capped = await provider.fetch_page(
-        ConnectionAccess("tok", {}),
-        SyncObjectType.CONTACT,
-        since=new - timedelta(seconds=1),
-        page_token="9950",
-        page_size=200,
-    )
-    assert capped.next_page_token is None
+    # The 10,000-result cap: tests/test_sync_reliability.py.
 
 
 async def test_hubspot_search_pages_with_an_integer_after(
@@ -581,7 +569,8 @@ def test_hubspot_event_parsing() -> None:
         ]
     ).encode()
     events = parse_hubspot_events(body)
-    assert [(e.event_id, e.object_type) for e in events] == [
+    # The key of an event is its id plus a hash (tests/test_sync_reliability.py).
+    assert [(e.event_id.split(":")[0], e.object_type) for e in events] == [
         ("1", SyncObjectType.COMPANY),
         ("2", None),
     ]
@@ -793,7 +782,7 @@ async def _deal_page(crm: FakeCRM, http: httpx.AsyncClient, *, full: bool = Fals
 async def test_hubspot_deal_links_are_read_by_every_sync(
     crm: FakeCRM, http: httpx.AsyncClient, full: bool
 ) -> None:
-    now = datetime.now(UTC)
+    now = datetime.now(UTC) - timedelta(hours=1)  # recent changes come on a later page
     crm.hubspot.put("deals", "d1", now, _company=["30", "4", "200"], _primary="200", _contact="7")
     crm.hubspot.put("deals", "d2", now, _company=["30", "4"], _contact=["12", "9"])
     crm.hubspot.put("deals", "d3", now)
@@ -843,7 +832,8 @@ async def test_hubspot_partial_association_answers(
     retry: bool,
 ) -> None:
     for deal_id in ("d1", "d2"):
-        crm.hubspot.put("deals", deal_id, datetime.now(UTC), _company="c1", _contact="p1")
+        when = datetime.now(UTC) - timedelta(hours=1)
+        crm.hubspot.put("deals", deal_id, when, _company="c1", _contact="p1")
     crm.hubspot.association_errors = {"d1": errors}
     crm.hubspot.association_silence = {"d1": silence}
     first, second = (await _deal_page(crm, http)).records
@@ -868,7 +858,7 @@ async def test_a_failed_link_is_retried_even_if_the_second_answer_is_silent() ->
 async def test_hubspot_failed_association_request_fails_the_page(
     crm: FakeCRM, http: httpx.AsyncClient
 ) -> None:
-    crm.hubspot.put("deals", "d1", datetime.now(UTC), _company="c1")
+    crm.hubspot.put("deals", "d1", datetime.now(UTC) - timedelta(hours=1), _company="c1")
     crm.hubspot.fail(ASSOCIATIONS, 503)
     with pytest.raises(ProviderError) as failed:
         await _deal_page(crm, http)

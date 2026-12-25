@@ -4,6 +4,9 @@ HubSpot (verified, see https://developers.hubspot.com/docs/api/webhooks/validati
 * ``X-HubSpot-Signature-v3`` = base64(HMAC-SHA256(app client secret,
   method + uri + body + timestamp)); ``X-HubSpot-Request-Timestamp`` must be
   within 5 minutes (replay protection); compared in constant time.
+* HubSpot does not guarantee that ``eventId`` is unique, and may deliver one
+  notification more than once. A duplicate is the same notification, apart from
+  its ``attemptNumber``: see ``_hubspot_event_key``.
 * The body is a JSON array of events with ``eventId``, ``portalId``,
   ``subscriptionType`` (e.g. ``contact.propertyChange``), ``objectId``...
 
@@ -12,7 +15,9 @@ provider account id (``portalId``) is looked up through the narrow database
 function ``revnex_route_webhook`` to find the connection(s) and their
 organizations. Each event is then stored per connection (unique per event
 id -> a replayed or duplicated event is ignored) and processed by the worker,
-which turns it into a coalesced incremental sync of that object type.
+which turns it into a coalesced incremental sync of that object type. An event
+that arrives while such a sync is RUNNING stays ``received`` until that sync is
+over (it may already have read past the record); the sweeper hands it out again.
 
 Salesforce (Outbound Messages, sent by a Flow / workflow rule as a SOAP 1.1
 POST). They carry no signature, so REVNEX does not rely on the message to
@@ -49,11 +54,13 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import unquote
 from xml.etree import ElementTree
 
-from sqlalchemy import select, text
+from sqlalchemy import select, text, tuple_
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import Database
 from app.db.tenancy import set_current_organization
@@ -66,7 +73,9 @@ from app.modules.integrations.jobs import (
 from app.modules.integrations.models import (
     ConnectionStatus,
     IntegrationConnection,
+    SyncJob,
     SyncObjectType,
+    SyncStatus,
     SyncTrigger,
     SyncType,
     WebhookEvent,
@@ -153,6 +162,17 @@ class ParsedEvent:
     payload_hash: str
 
 
+def _hubspot_event_key(event_id: object, item: dict[str, Any]) -> str:
+    """``eventId`` plus a hash of everything but the delivery attempt.
+
+    Two different changes with one ``eventId`` are kept apart. If a repeated
+    delivery ever differs in more than its attempt number, the cost is one
+    extra sync; dropping a real change would cost data."""
+    same = {name: value for name, value in item.items() if name != "attemptNumber"}
+    canonical = json.dumps(same, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"{str(event_id)[:180]}:{hashlib.sha256(canonical).hexdigest()}"
+
+
 def parse_hubspot_events(body: bytes) -> list[ParsedEvent]:
     try:
         data = json.loads(body)
@@ -172,7 +192,7 @@ def parse_hubspot_events(body: bytes) -> list[ParsedEvent]:
         canonical = json.dumps(item, sort_keys=True, separators=(",", ":")).encode("utf-8")
         events.append(
             ParsedEvent(
-                event_id=str(event_id)[:255],
+                event_id=_hubspot_event_key(event_id, item),
                 account_id=str(portal_id)[:255],
                 subscription_type=subscription[:100],
                 object_type=_HUBSPOT_OBJECTS.get(prefix),
@@ -375,6 +395,40 @@ async def store_events(
     return counts
 
 
+async def _covered(session: AsyncSession, event: WebhookEvent) -> bool:
+    """Will a sync that starts AFTER this event read the change?
+
+    Yes if the active job has not started yet. While it is running: only if an
+    earlier event of the same kind is waiting too. That one queues the next
+    sync, so a burst of notifications leaves one waiting event, not thousands.
+    An event another worker is handling right now does not count (SKIP LOCKED):
+    it may already be tied to the running sync."""
+    pending = await session.scalar(
+        select(SyncJob.id).where(
+            SyncJob.organization_id == event.organization_id,
+            SyncJob.integration_connection_id == event.integration_connection_id,
+            SyncJob.object_type == event.object_type,
+            SyncJob.status == SyncStatus.PENDING.value,
+        )
+    )
+    if pending is not None:
+        return True
+    earlier = await session.scalar(
+        select(WebhookEvent.id)
+        .where(
+            WebhookEvent.organization_id == event.organization_id,
+            WebhookEvent.integration_connection_id == event.integration_connection_id,
+            WebhookEvent.object_type == event.object_type,
+            WebhookEvent.processing_status == WebhookStatus.RECEIVED.value,
+            tuple_(WebhookEvent.received_at, WebhookEvent.id) < tuple_(event.received_at, event.id),
+        )
+        .order_by(WebhookEvent.received_at, WebhookEvent.id)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+    return earlier is not None
+
+
 async def process_webhook_event(
     database: Database,
     runtime: IntegrationRuntime,
@@ -424,6 +478,11 @@ async def process_webhook_event(
             requested_by_user_id=None,
             max_attempts=runtime.settings.sync_max_attempts,
         )
+        if not result.created and not await _covered(session, event):
+            # Nothing is stored: the event stays "received" and the sweeper
+            # publishes it again until the running sync is over.
+            await session.rollback()
+            return "deferred"
         event.processing_status = WebhookStatus.PROCESSED.value
         if result.created:
             record_integration_event(

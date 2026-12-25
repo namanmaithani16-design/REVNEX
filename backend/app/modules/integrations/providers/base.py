@@ -39,12 +39,14 @@ class ProviderErrorCode(StrEnum):
     BAD_REQUEST = "bad_request"
     UNAVAILABLE = "provider_unavailable"  # 5xx, timeouts, network errors
     INVALID_RESPONSE = "invalid_response"
+    INCOMPLETE_RESPONSE = "incomplete_response"  # part of an answer is missing: ask again
     UNSUPPORTED = "unsupported"
 
 
 _RETRYABLE = {
     ProviderErrorCode.RATE_LIMITED,
     ProviderErrorCode.UNAVAILABLE,
+    ProviderErrorCode.INCOMPLETE_RESPONSE,
 }
 
 
@@ -127,10 +129,10 @@ class ExternalRecord:
 class RecordPage:
     records: list[ExternalRecord]
     next_page_token: str | None
-    # True when the provider cannot page further with this query (e.g.
-    # HubSpot search's 10,000-result cap) but more records may exist after
-    # the newest timestamp seen: the engine re-queries from that point.
-    restart_from_cursor: bool = False
+    # True when an incremental read cannot prove that it returns every changed
+    # record (e.g. more than 10,000 HubSpot records with one modification
+    # time): the engine reads the whole object type instead.
+    needs_full_read: bool = False
 
 
 @dataclass(frozen=True, slots=True)

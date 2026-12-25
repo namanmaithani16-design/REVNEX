@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import Select, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
 
@@ -61,6 +61,19 @@ def apply_sort(
     descending = sort.startswith("-")
     column = columns[sort.lstrip("-")]
     return query.order_by(column.desc() if descending else column.asc(), tiebreak)
+
+
+def is_data_error(exc: DBAPIError) -> bool:
+    """PostgreSQL refused a VALUE (SQLSTATE class 22, "data exception"), or the
+    driver could not encode it. Never true for a lost connection, a timeout, a
+    deadlock or a wrong statement: those are not the fault of the data."""
+    if exc.connection_invalidated:
+        return False
+    if str(getattr(exc.orig, "sqlstate", None) or "").startswith("22"):
+        return True
+    # asyncpg's client-side DataError ("invalid input for query argument") is the
+    # only one of its errors that is a ValueError.
+    return isinstance(getattr(exc.orig, "__cause__", None), ValueError)
 
 
 def violated_constraint(exc: IntegrityError) -> str | None:

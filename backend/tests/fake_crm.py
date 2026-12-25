@@ -158,15 +158,16 @@ class FakeHubSpot:
                 if "after" in body and not isinstance(body["after"], int):
                     # Documented: the search `after` must be an integer.
                     return httpx.Response(400, json={"category": "VALIDATION_ERROR"})
-                since_ms = int(body["filterGroups"][0]["filters"][0]["value"])
+                limits = {
+                    f["operator"]: int(f["value"]) for f in body["filterGroups"][0]["filters"]
+                }
+                assert limits.keys() <= {"GTE", "LTE"}
                 matching = [
                     rid
                     for rid in records
-                    if datetime.fromisoformat(
-                        records[rid][modified_key].replace("Z", "+00:00")
-                    ).timestamp()
-                    * 1000
-                    >= since_ms
+                    if limits["GTE"]
+                    <= int(_parse(records[rid][modified_key]).timestamp() * 1000)
+                    <= limits.get("LTE", 10**15)
                 ]
                 matching.sort(key=lambda rid: (records[rid][modified_key], rid))
                 return self._page(
@@ -240,7 +241,7 @@ class FakeHubSpot:
                 }
             return {"id": rid, "properties": props, "updatedAt": stored[modified_key]}
 
-        body: dict[str, Any] = {"results": [item(rid) for rid in chunk]}
+        body: dict[str, Any] = {"total": len(ids), "results": [item(rid) for rid in chunk]}
         if start + limit < len(ids):
             body["paging"] = {"next": {"after": str(start + limit)}}
         return httpx.Response(200, json=body)

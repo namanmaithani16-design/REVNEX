@@ -375,9 +375,9 @@ class SalesforceProvider(IntegrationProvider):
         try:
             # parse_float=Decimal: amounts stay exact (no binary floating point).
             data = json.loads(response.content, parse_float=Decimal)
-        except ValueError as exc:
+        except ValueError as exc:  # e.g. a body that was cut off
             raise ProviderError(
-                ProviderErrorCode.INVALID_RESPONSE, "Salesforce returned invalid JSON"
+                ProviderErrorCode.INCOMPLETE_RESPONSE, "Salesforce returned unreadable JSON"
             ) from exc
         if not isinstance(data, dict):
             raise ProviderError(
@@ -482,7 +482,7 @@ class SalesforceProvider(IntegrationProvider):
         rows = data.get("records")
         if not isinstance(rows, list):
             raise ProviderError(
-                ProviderErrorCode.INVALID_RESPONSE, "Salesforce returned no records list"
+                ProviderErrorCode.INCOMPLETE_RESPONSE, "Salesforce returned no records list"
             )
         records: list[ExternalRecord] = []
         for row in rows:
@@ -499,5 +499,12 @@ class SalesforceProvider(IntegrationProvider):
                 )
             )
         next_url = clean_str(data.get("nextRecordsUrl"))
-        done = data.get("done", True) is not False
+        done = data.get("done") is True
+        if not done and next_url is None:
+            # Never take a missing part for the end: the cursor would pass the
+            # records that were not sent.
+            raise ProviderError(
+                ProviderErrorCode.INCOMPLETE_RESPONSE,
+                "Salesforce did not say where the remaining records are",
+            )
         return RecordPage(records=records, next_page_token=None if done else next_url)

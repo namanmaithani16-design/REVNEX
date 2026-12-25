@@ -46,7 +46,7 @@ import logging
 import re
 import uuid
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -58,7 +58,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.db.repository import violated_constraint
+from app.db.repository import is_data_error, violated_constraint
 from app.modules.companies.models import Company
 from app.modules.companies.schemas import CompanyCreate
 from app.modules.contacts.models import Contact
@@ -154,6 +154,21 @@ class IngestionStats:
                 parts.append(f"restored {restored} {kind} link(s)")
         return "; ".join(parts)[:4000] or None
 
+
+# The NUL character, and halves of a UTF-16 pair (JSON can carry both).
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+# Only free text is cleaned of them. In an amount, a currency, an email or an id
+# the rest would be ANOTHER valid value: those are left to validation.
+_FREE_TEXT = {
+    "name",  # company, deal
+    "first_name",
+    "last_name",
+    "company_name",  # lead
+    "job_title",
+    "description",
+    "industry",
+    "stage",
+}
 
 # --- field policies -------------------------------------------------------------------
 
@@ -352,6 +367,7 @@ class IngestionEngine:
     async def ingest(self, record: ExternalRecord) -> Outcome:
         """Apply one record. Never raises for bad data: the outcome is counted."""
         self.stats.fetched += 1
+        record = self._storable(record)
         if not record.external_id or len(record.external_id) > 255:
             self.stats.note("invalid:external_id", record.external_id[:40] or "?")
             self.stats.count(Outcome.FAILED)
@@ -363,13 +379,22 @@ class IngestionEngine:
                     outcome = await self._apply_opportunity(record)
                 else:
                     outcome = await self._apply(record)
-        except IntegrityError as exc:
+        except DBAPIError as exc:
             # The SAVEPOINT rolled back this record only (opportunity AND its
-            # mapping together). Typically a concurrent insert of the same
-            # external record: retryable, so the cursor is held for it.
-            constraint = violated_constraint(exc) or "integrity_error"
-            self.stats.note(f"conflict:{constraint}", record.external_id)
-            self.stats.retry_later(record.updated_at)
+            # mapping together).
+            if isinstance(exc, IntegrityError):
+                # Typically a concurrent insert of the same external record:
+                # retryable, so the cursor is held for it.
+                constraint = violated_constraint(exc) or "integrity_error"
+                self.stats.note(f"conflict:{constraint}", record.external_id)
+                self.stats.retry_later(record.updated_at)
+            elif is_data_error(exc):
+                # A value the database cannot store. The same value would fail
+                # again, so the cursor is not held. The error itself quotes the
+                # value: never log it.
+                self.stats.note("invalid:refused_by_database", record.external_id)
+            else:
+                raise  # connection, timeout, deadlock, bug: the job fails and retries
             del self.missing_links[missing_before:]  # rolled back with the record
             self.taken_values.pop((record.object_type, record.external_id), None)
             outcome = Outcome.FAILED
@@ -377,6 +402,27 @@ class IngestionEngine:
             self._note_unknown_links(record)
         self.stats.count(outcome)
         return outcome
+
+    def _storable(self, record: ExternalRecord) -> ExternalRecord:
+        """Remove characters PostgreSQL cannot store from free text (``_FREE_TEXT``)."""
+        fields = dict(record.fields)
+        changed = [
+            name
+            for name in sorted(_FREE_TEXT & fields.keys())
+            if isinstance(fields[name], str) and _UNSTORABLE.search(fields[name])
+        ]
+        for name in changed:
+            fields[name] = _UNSTORABLE.sub("", fields[name]).strip()
+            if not fields[name]:
+                del fields[name]  # nothing usable was sent: not the same as "empty"
+        external_id = record.external_id
+        if _UNSTORABLE.search(external_id):
+            external_id = ""  # an id is never repaired: it could become another record's
+        for name in changed:
+            self.stats.note(f"removed_characters:{name}", external_id or "?")
+        if not changed and external_id == record.external_id:
+            return record
+        return replace(record, external_id=external_id, fields=fields)
 
     def _note_unknown_links(self, record: ExternalRecord) -> None:
         for kind in record.unknown_links:
@@ -492,14 +538,18 @@ class IngestionEngine:
         )
         return found
 
-    async def _crm_link(self, kind: SyncObjectType, fields: dict[str, Any]) -> CrmLink | None:
+    async def _crm_link(self, kind: SyncObjectType, record: ExternalRecord) -> CrmLink | None:
         """Where the CRM says this record belongs; None = it did not say."""
         field_name = f"{kind.value}_external_id"
-        if field_name not in fields:
+        if field_name not in record.fields:
             return None
-        external_id = _text(fields[field_name])
+        external_id = _text(record.fields[field_name])
         if external_id is None:
             return CrmLink(kind, None)
+        if _UNSTORABLE.search(external_id):
+            # Not an id, so it names no record: the link stays as it is.
+            self.stats.note(f"dropped_invalid:{field_name}", record.external_id)
+            return None
         linked_id = await self._resolve_existing(kind, external_id)
         if linked_id is not None:
             return CrmLink(kind, external_id, linked_id)
@@ -638,7 +688,7 @@ class IngestionEngine:
             name: validated[name] for name in MANAGED_FIELDS[object_type] if name in validated
         }
         link = (
-            await self._crm_link(SyncObjectType.COMPANY, record.fields)
+            await self._crm_link(SyncObjectType.COMPANY, record)
             if object_type is SyncObjectType.CONTACT
             else None
         )
@@ -806,8 +856,8 @@ class IngestionEngine:
         if incoming is None:
             return Outcome.FAILED
         links = [
-            await self._crm_link(SyncObjectType.COMPANY, record.fields),
-            await self._crm_link(SyncObjectType.CONTACT, record.fields),
+            await self._crm_link(SyncObjectType.COMPANY, record),
+            await self._crm_link(SyncObjectType.CONTACT, record),
         ]
         # The CRM's own creation time (Sprint 4D-3): kept OUT of the merge
         # groups and synced_values; filled once, never REVNEX's import time.

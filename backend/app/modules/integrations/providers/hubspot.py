@@ -16,8 +16,8 @@ Endpoints used (HubSpot developer docs, checked 2026-11):
                ?limit&after&properties  (paging.next.after)
 * Incremental: POST /crm/v3/objects/{type}/search, filter + sort on the
                last-modified property, max 200 per page and 10,000 results per
-               query (we re-query from the newest timestamp after that);
-               ``after`` is sent as an integer. HubSpot's current search guide
+               query; ``after`` is sent as an integer. How pages stay complete
+               while records change: see ``_SearchPosition``. HubSpot's search guide
                documents the date-versioned path /crm/objects/2026-09/{type}/search;
                its versioning guide states the v3 paths remain supported.
 * Deal links:  POST /crm/associations/2026-09/deals/{companies|contacts}/batch/read
@@ -35,10 +35,11 @@ one-time, user-bound ``state``.
 """
 
 import dataclasses
+import json
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Final
 from urllib.parse import urlencode
 
 import httpx
@@ -69,6 +70,12 @@ REVOKE_PATH = "/oauth/2026-09/token/revoke"
 SEARCH_RESULT_CAP = 10_000
 LIST_PAGE_MAX = 100
 SEARCH_PAGE_MAX = 200
+# Records changed more recently than this are read separately. Same length as the
+# sync's CURSOR_OVERLAP: the next sync reads them again in any case. HubSpot says
+# that changes take "a few moments" to appear in search, so older ones are settled.
+SETTLE_TIME = timedelta(minutes=5)
+MAX_TIE_RESTARTS = 5
+SEARCH_LAG_RETRY_SECONDS = 60.0
 
 _OBJECTS: dict[SyncObjectType, tuple[str, str, list[str]]] = {
     # object type -> (HubSpot object, last-modified property, properties to fetch)
@@ -337,6 +344,114 @@ def _parse_links(
     return found | dict.fromkeys(none), failed
 
 
+def _ms(when: datetime) -> int:
+    return int(when.timestamp() * 1000)
+
+
+_NEEDS_FULL_READ: Final = "full read"
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _SearchPosition:
+    """Where an incremental search continues (the page token of this connector).
+
+    HubSpot pages a search by POSITION in a live result. A record edited while
+    we read moves to the end, everything after it moves up one place, and the
+    record at the page boundary is never returned. HubSpot documents no stable
+    order to page by (filtering or sorting by record id is not described), so
+    only the documented date filters are used, in three steps:
+
+    1. **Settled changes** (``low`` .. ``horizon``, 5 minutes ago): after each
+       page, ask again from the newest time on it, at position 0. Records can
+       only leave this range, never move inside it, so nothing is passed over.
+       The records at the boundary come twice; the sync ignores the repeat.
+    2. **More records with ONE time than fit on a page** (``low == high``): only
+       here positions are needed. If ``total`` changed meanwhile, a record left
+       and the group is read again. No proof, or over 10,000 records -> the
+       sync reads the whole object type instead.
+    3. **Recent changes** (after ``horizon``, ``high`` is None): plain paging.
+       The sync's cursor never passes them, so the next sync reads them again.
+    """
+
+    low: int  # milliseconds, inclusive
+    high: int | None  # milliseconds, inclusive; None: no upper limit (step 3)
+    horizon: int
+    after: int = 0
+    total: int | None = None  # of the first page of a group (step 2)
+    restarts: int = 0
+
+    @classmethod
+    def start(cls, since: int) -> "_SearchPosition":
+        horizon = _ms(datetime.now(UTC) - SETTLE_TIME)
+        return cls(since, horizon if since <= horizon else None, horizon)
+
+    @classmethod
+    def parse(cls, token: str) -> "_SearchPosition":
+        try:
+            low, high, horizon, after, total, restarts = json.loads(token)
+            return cls(
+                low=int(low),
+                high=None if high is None else int(high),
+                horizon=int(horizon),
+                after=int(after),
+                total=None if total is None else int(total),
+                restarts=int(restarts),
+            )
+        except (ValueError, TypeError):
+            raise ProviderError(
+                ProviderErrorCode.INVALID_RESPONSE, "Unexpected HubSpot search paging token"
+            ) from None
+
+    def token(self) -> str:
+        return json.dumps(
+            [self.low, self.high, self.horizon, self.after, self.total, self.restarts]
+        )
+
+    def _from(self, low: int) -> "_SearchPosition":
+        """Step 1 from ``low``, or step 3 once everything settled was read."""
+        return _SearchPosition(low, self.horizon if low <= self.horizon else None, self.horizon)
+
+    def next(
+        self, times: list[int], *, after: int | None, total: int | None, limit: int
+    ) -> "_SearchPosition | str | None":
+        """The position of the next page; None at the end."""
+        capped = after is not None and after + limit > SEARCH_RESULT_CAP
+        if self.high is None:  # step 3; what lies beyond the cap is read by the next sync
+            return None if after is None or capped else dataclasses.replace(self, after=after)
+        if self.low == self.high:  # step 2
+            return self._next_in_group(after, total, capped)
+        if after is None:
+            return self._from(self.horizon + 1)
+        # A time after the horizon belongs to a record that was edited just now
+        # while the search still sorts it by its old time: not a safe position.
+        newest = max((t for t in times if t <= self.horizon), default=None)
+        if newest is not None and newest > self.low:
+            return self._from(newest)
+        if newest == self.low:
+            return dataclasses.replace(self, high=self.low)
+        raise ProviderError(
+            ProviderErrorCode.UNAVAILABLE,
+            "HubSpot search does not show the latest changes yet",
+            retry_after=SEARCH_LAG_RETRY_SECONDS,
+        )
+
+    def _next_in_group(
+        self, after: int | None, total: int | None, capped: bool
+    ) -> "_SearchPosition | str":
+        first = total if self.after == 0 else self.total
+        if after is None and self.after == 0:
+            return self._from(self.low + 1)  # it fits on one page after all
+        if total is None or capped:
+            return _NEEDS_FULL_READ
+        if total != first:
+            if self.restarts >= MAX_TIE_RESTARTS:
+                return _NEEDS_FULL_READ
+            return dataclasses.replace(self, after=0, total=None, restarts=self.restarts + 1)
+        if after is None:
+            return self._from(self.low + 1)
+        return dataclasses.replace(self, after=after, total=first)
+
+
 class HubSpotProvider(IntegrationProvider):
     key = "hubspot"
     display_name = "HubSpot"
@@ -524,31 +639,27 @@ class HubSpotProvider(IntegrationProvider):
             )
 
         # Incremental: search for records modified at/after the cursor, oldest first.
+        position = (
+            _SearchPosition.parse(page_token) if page_token else _SearchPosition.start(_ms(since))
+        )
         limit = min(page_size, SEARCH_PAGE_MAX)
+        filters = [
+            {"propertyName": modified_property, "operator": "GTE", "value": str(position.low)}
+        ]
+        if position.high is not None:
+            filters.append(
+                {"propertyName": modified_property, "operator": "LTE", "value": str(position.high)}
+            )
         body: dict[str, Any] = {
-            "filterGroups": [
-                {
-                    "filters": [
-                        {
-                            "propertyName": modified_property,
-                            "operator": "GTE",
-                            "value": str(int(since.timestamp() * 1000)),
-                        }
-                    ]
-                }
-            ],
+            "filterGroups": [{"filters": filters}],
             "sorts": [{"propertyName": modified_property, "direction": "ASCENDING"}],
             "properties": properties,
             "limit": limit,
         }
-        if page_token:
+        if position.after:
             # HubSpot's search guide: "format the value in the after parameter
             # as an integer" (the list endpoint takes it as a query string).
-            if not page_token.isdigit():
-                raise ProviderError(
-                    ProviderErrorCode.INVALID_RESPONSE, "Unexpected HubSpot search paging token"
-                )
-            body["after"] = int(page_token)
+            body["after"] = position.after
         response = await self._send(
             "POST",
             f"{self.api_base}/crm/v3/objects/{hs_object}/search",
@@ -557,15 +668,24 @@ class HubSpotProvider(IntegrationProvider):
             json=body,
         )
         data = self._json(response, "HubSpot")
-        records = await self._with_links(
-            object_type, self._records(object_type, data, modified_property), headers
-        )
+        found = self._records(object_type, data, modified_property)
         after = self._next_after(data)
-        if after is not None and (not after.isdigit() or int(after) + limit > SEARCH_RESULT_CAP):
-            # Search cannot page past 10,000 results: continue from the newest
-            # timestamp instead (records are sorted ascending by it).
-            return RecordPage(records=records, next_page_token=None, restart_from_cursor=True)
-        return RecordPage(records=records, next_page_token=after)
+        if after is not None and not after.isdigit():
+            raise ProviderError(
+                ProviderErrorCode.INVALID_RESPONSE, "Unexpected HubSpot search paging token"
+            )
+        total = data.get("total")
+        step = position.next(
+            [_ms(record.updated_at) for record in found if record.updated_at is not None],
+            after=int(after) if after is not None else None,
+            total=total if isinstance(total, int) else None,
+            limit=limit,
+        )
+        return RecordPage(
+            records=await self._with_links(object_type, found, headers),
+            next_page_token=step.token() if isinstance(step, _SearchPosition) else None,
+            needs_full_read=step is _NEEDS_FULL_READ,
+        )
 
     async def _with_links(
         self, object_type: SyncObjectType, records: list[ExternalRecord], headers: dict[str, str]
